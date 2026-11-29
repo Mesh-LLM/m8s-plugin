@@ -1,0 +1,151 @@
+---
+title: Compute operations
+description: The five m8s.operator/v0 compute operations, their requests and responses, and the failure semantics around quotes, intent, and removal.
+---
+
+# Compute operations
+
+The `compute` tool implements the versioned `m8s.operator/v0` interface. It
+accepts exactly one operation per call — a JSON object tagged by its
+`operation` field, with unknown fields rejected. Every response is wrapped in
+an envelope:
+
+```json
+{"schema":"m8s.operator/v0","result":{}}
+```
+
+The Mesh host calls the tool over MCP; the desktop's local adapter pipes the
+same JSON to `m8s-plugin --request` on stdin (at most 8192 bytes) and reads
+the same versioned response from stdout. Both share one implementation in
+`plugin/src/operator.rs`. Raw controller errors and private file contents are
+never returned to callers — failures surface as a generic refusal.
+
+The same operations drive one flow: `offers` → `quote` → `launch` → `status` →
+`remove`. Quotes expire after 30 seconds, `launch` consumes one durable
+attempt, and `remove` only ever *requests* removal.
+
+## `offers`
+
+Read-only provider offer listing. The controller runs `m8s prototype
+vast-offers` with the plan's credential file and a fixed 80 GB disk filter:
+
+```json
+{"operation":"offers"}
+```
+
+Returns the controller's offer JSON as `result`. Like `status`, it stays
+available while another operation holds the control directory lock.
+
+## `quote`
+
+Read-only booking estimate for one offer:
+
+```json
+{"operation":"quote","offer_id":123,"machine_id":456}
+```
+
+Before pricing anything, the plugin re-reads the token target file and verifies
+the live worker status on the configured console port still reports the same
+`node_id` and `mesh_id`. It then runs `m8s prototype vast-quote` against the
+plan's `expected_account_id` and computes a conservative full-reserve
+estimate — compute plus storage for the planned runtime and cleanup, a 64 GB
+transfer allowance, and contingency — refusing prices that exceed the selected
+plan. The quote is written as a private `quote-<id>.json` file and returned:
+
+```json
+{
+  "quote_id": "64 hex characters",
+  "expires_at": "now + 30 seconds",
+  "model": "Qwen 3.8 27B · token-only v0",
+  "target": {"node_id": "…", "mesh_id": "…"},
+  "cap_micro_usd": 5000000,
+  "estimated_reserve_micro_usd": 123456,
+  "prices": {},
+  "admission": "token-only-provider-trusted",
+  "certificate_verified": false
+}
+```
+
+A quote is an estimate only. Do not treat an offer or quote as a rental or as
+readiness proof.
+
+## `launch`
+
+```json
+{"operation":"launch","quote_id":"value returned by a fresh quote"}
+```
+
+Launch independently rechecks provider conditions and budget before `CREATE`:
+the quote must be unexpired, the recorded target must be byte-identical to the
+current target file and still verify live, the plan must be unchanged, and the
+allowance must cover the reserve. It then writes the plan and the durable
+`operator-intent.json` record, spawns the controller
+(`m8s prototype launch --plan …`) detached with stderr captured to
+`operator.log`, and returns immediately:
+
+```json
+{"accepted":true,"admission":"token-only-provider-trusted","certificate_verified":false}
+```
+
+One durable attempt per control directory. A consumed intent is never reset by
+a tool call; a failed launch is retried only with a new, separately reconciled
+attempt — never by deleting intent or accounting files.
+
+## `status`
+
+Read-only projection of the attempt:
+
+```json
+{"operation":"status"}
+```
+
+The result includes: `provider_configured` (credential file presence only —
+never its value or location), `worker_status` (a fresh, at-most-30-seconds-old
+worker observation with phase and resource counters; private values are
+stripped), `ready` (target verified live, exactly one peer matching the
+recorded node, intent active, no removal requested), `attempt_consumed`,
+`offer_id`, `expires_at`, `removal_requested`, `instance_id`, `node_id`,
+`target`, `provider_confirmed_removed`, `inference_verified`,
+`certificate_verified` (always `false` in token mode), and `admission`.
+
+`inference_verified` is only reported after removal, from retained evidence
+that shows the selected mesh, the sole intended remote peer, the exact model
+response and a real canary, and provider-confirmed absence — and it is still
+token-mode verification, never owner certification.
+
+## `remove`
+
+```json
+{"operation":"remove"}
+```
+
+Requires a consumed attempt. It writes a `down-requested` marker that the
+controller's independent cleanup acts on, and returns immediately:
+
+```json
+{"removal_requested":true,"removed":false}
+```
+
+Removal requires matching provider-confirmed absence — poll `status` until
+`provider_confirmed_removed` is true. Failed or unsettled attempts retain
+their reservations; stopped instances are not treated as destroyed.
+
+## Failure semantics
+
+| Symptom | Cause |
+| --- | --- |
+| `Another operation is active` | A quote, launch, or remove holds the exclusive control-directory lock. |
+| `Attempt already consumed or invalid offer` | The durable intent file exists; one attempt per control directory. |
+| `Expired quote or changed target` | More than 30 seconds since the quote, or the target file changed. |
+| `Selected mesh changed` | Live console status no longer matches the target's node/mesh identity. |
+| `Budget does not cover the full reserve` | Prices exceed the plan's reserves or cumulative allowance. |
+| Generic "Compute operation refused" | Deliberate: raw controller errors and private paths are withheld; inspect controller logs and the control directory. |
+
+## Authoritative references
+
+- Operation contract:
+  [plugin/README.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/plugin/README.md)
+- Implementation and tests:
+  [plugin/src/operator.rs](https://github.com/Mesh-LLM/m8s-plugin/blob/main/plugin/src/operator.rs)
+- Runbook and acceptance gates:
+  [docs/V0_TOKEN_JOIN.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/V0_TOKEN_JOIN.md)

@@ -1,0 +1,104 @@
+---
+title: Prepare the private plan
+description: The M8S_V0_PLAN file and token target select the mesh, image, budget, and cleanup reserves. The shipped template is inert by design.
+---
+
+# Prepare the private plan
+
+`M8S_V0_PLAN` selects everything binding for a launch: the mesh, the worker
+image, the credential file, the budget, and the cleanup reserves. No tool
+argument can change any of it. Prepare a fresh private plan from the inert
+template
+([docs/v0-plan.template.json](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/v0-plan.template.json))
+only after reconciling the operator's budget and selecting a qualified stock
+worker image. Keep the plan and join token private.
+
+## Filesystem rules
+
+- Create the private `control_directory` with mode `0700`; leave the fresh
+  attempt `directory` nonexistent.
+- Use canonical absolute paths and mode `0600` for the plan, target, and join
+  files. On macOS that means `/private/tmp/…`, not the `/tmp` symlink.
+- The plugin re-validates ownership, modes, size (plan at most 32 KiB), and
+  canonicalization on every operation and refuses anything else.
+
+## Plan fields
+
+The plan schema is `m8s.vast-demo/v1`. Fields the template ships with:
+
+| Field | Meaning |
+| --- | --- |
+| `directory` | Attempt directory for controller evidence; leave nonexistent for a fresh attempt. |
+| `mesh` | Absolute path recorded for the stock Mesh runtime. |
+| `credential_file` | Absolute path to the selected credential file (for example the workspace `.env` with `VAST_API_KEY`). Never printed or returned. |
+| `image` | Qualified immutable stock worker image digest. Never substitute the historical private-fork image. |
+| `expected_account_id` | Provider account the controller checks quotes against. |
+| `disk_gb` | Requested disk, `80` in the template. `offers` and `quote` use the same fixed value. |
+| `policy` | The money and time bounds: `trial_all_in`, `monthly_all_in`, `total_hourly`, `instance_hourly`, `max_instances`, `max_runtime_seconds` (template `1500`), `minimum_cleanup_seconds` (`240`), `minimum_contingency` (`1000000`), and the cumulative `baseline` of prior spending. |
+| `request.quote` | Runtime/cleanup/contingency reserves for the estimate. Runtime plus cleanup must stay within 1800 seconds. |
+| `model` | Must be `qwen3.8-27b`; anything else is refused. |
+| `control_directory` | Private `0700` directory holding quotes, intent, and logs. Must exist. |
+| `token_target` | Absolute path to the token target file (below). Its presence and the absence of an `attachment` key are what make the plan explicitly token-only. |
+
+The template also ships `offer_id` (starts `null`; the plugin records the
+chosen offer on the quote snapshot), plus `owner`, `node_uid`, and `tier`
+labeling fields.
+
+## Token target file
+
+The private, operator-selected target file binds the operation to one node in
+one mesh:
+
+```json
+{
+  "schema": "m8s.token-target/v0",
+  "admission": "token-only-provider-trusted",
+  "join_file": "/absolute/private/join-token",
+  "api_port": 9337,
+  "console_port": 3131,
+  "node_id": "replace-with-selected-node-id",
+  "mesh_id": "replace-with-selected-mesh-id"
+}
+```
+
+The join file contains only the selected mesh's invite token. Never put it in
+plugin arguments, provider launch metadata, argv, logs, a README, or a
+recording. Target identity is rechecked before launch and throughout
+verification against the worker's loopback console `/api/status`; a changed
+node or mesh refuses the operation. v0 refuses ambiguous multi-host canary
+attribution: use a model-free client and exactly one remote host.
+
+## Why the template cannot launch
+
+The template deliberately prevents launch until a qualified operator fills it:
+its zero budgets, unknown accounting status, and unqualified image placeholder
+all fail validation. Enforced bounds include:
+
+- The allowance (`trial_all_in` minus prior lifetime spending) must be between
+  1 and 6,000,000 micro-USD.
+- Quotes include a conservative full reserve — compute, storage, a 64 GB
+  transfer allowance, and contingency — and reject prices that exceed the
+  selected plan, including transfer, cleanup, and contingency.
+- The policy validity window must cover the whole planned run, including
+  cleanup seconds.
+
+## What commonly goes wrong
+
+- **"Approval expired"** — the plan's `valid_from`/`valid_until` window must
+  cover the planned runtime plus cleanup.
+- **"Selected mesh changed"** — the target file's `node_id`/`mesh_id` must
+  match the live worker status on the configured console port.
+- **"Expired quote or changed target"** — quotes expire after 30 seconds and
+  are bound to the exact target snapshot they were priced against.
+- **"Another operation is active"** — a quote, launch, or remove holds the
+  control directory's exclusive lock. Read-only `status` and `offers` stay
+  available while a mutation runs.
+
+## Authoritative references
+
+- v0 design and runbook:
+  [docs/V0_TOKEN_JOIN.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/V0_TOKEN_JOIN.md)
+- Inert template:
+  [docs/v0-plan.template.json](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/v0-plan.template.json)
+- Secure-admission decision:
+  [docs/decisions/P001-secure-admission.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/decisions/P001-secure-admission.md)
