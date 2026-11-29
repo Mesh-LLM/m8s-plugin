@@ -40,6 +40,10 @@ The plan schema is `m8s.vast-demo/v1`. Fields the template ships with:
 | `control_directory` | Private `0700` directory holding quotes, intent, and logs. Must exist. |
 | `token_target` | Absolute path to the token target file (below). Its presence and the absence of an `attachment` key are what make the plan explicitly token-only. |
 
+The template also ships `offer_id` (starts `null`; the plugin records the
+chosen offer on the quote snapshot), plus `owner`, `node_uid`, and `tier`
+labeling fields.
+
 ## Token target file
 
 The private, operator-selected target file binds the operation to one node in

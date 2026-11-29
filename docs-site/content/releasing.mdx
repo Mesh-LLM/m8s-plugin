@@ -12,14 +12,22 @@ tree.
 
 ## What CI runs
 
-`.github/workflows/ci.yml` triggers on pull requests to `main` and runs two
-steps on `ubuntu-24.04` with Rust 1.98.0 and two parallel build jobs:
+`.github/workflows/ci.yml` triggers on pull requests to `main`. Its single
+`check` job ("Checks and mock demo") runs on `ubuntu-24.04` with Rust 1.98.0
+and two parallel build jobs, in order:
 
 1. `python3 -B scripts/test-check-profiles` — validates the check-profile
    definitions.
 2. `./scripts/check --no-pty --no-acl-mutation` — formatting, workspace tests
    with all features, and Clippy, excluding known synthetic PTY-cleanup and
    ACL-mutating tests.
+3. Standalone plugin checks — `cargo fmt`, `cargo test`, and `cargo clippy`
+   against `plugin/Cargo.toml`, locked and capped at two jobs.
+4. `python3 -B scripts/check-provider-features` — provider feature boundaries.
+5. `python3 -B -m unittest discover -s deploy/container/tests` and
+   `deploy/container/release.py audit --dockerfiles deploy/container` —
+   container tooling tests and a Dockerfile pin/layering audit.
+6. `./scripts/mock-e2e` — the mock end-to-end demo.
 
 The exclusions are **test selection only** — not an unfiltered full test run
 or ACL qualification; maintain them as tests evolve. Locally, run
