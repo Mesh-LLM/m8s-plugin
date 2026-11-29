@@ -16,6 +16,10 @@ whose operator accepts the provider's access to worker memory and inference data
 No admission policy is silently disabled. Certified admission is tracked in
 [issue #1](https://github.com/Mesh-LLM/m8s-plugin/issues/1).
 
+The same guidance is published as a browsable site in [docs-site](docs-site/)
+(Nextra, the same docs framework Skippy uses): `npm run dev` from that
+directory serves it locally and `npm run build` produces the static output.
+
 ## Implementation
 
 - The controller retains durable launch intent, cumulative accounting, bounded

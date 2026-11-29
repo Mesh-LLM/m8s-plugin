@@ -1,0 +1,73 @@
+---
+title: Building and checking
+description: CI, check profiles, packaging, and versioning. There is no release pipeline yet; CI runs checks only.
+---
+
+# Building and checking
+
+The repository is WIP: CI currently runs **checks only** — there is no release
+or publish pipeline. Releases are effectively local: you build, package, and
+install the plugin archive yourself, and the controller runs from your build
+tree.
+
+## What CI runs
+
+`.github/workflows/ci.yml` triggers on pull requests to `main` and runs two
+steps on `ubuntu-24.04` with Rust 1.98.0 and two parallel build jobs:
+
+1. `python3 -B scripts/test-check-profiles` — validates the check-profile
+   definitions.
+2. `./scripts/check --no-pty --no-acl-mutation` — formatting, workspace tests
+   with all features, and Clippy, excluding known synthetic PTY-cleanup and
+   ACL-mutating tests.
+
+The exclusions are **test selection only** — not an unfiltered full test run
+or ACL qualification; maintain them as tests evolve. Locally, run
+`./scripts/check` (or `just check`) and consult `scripts/check --help` for the
+profiles. Heavy builds are capped at two compiler jobs by repo convention, and
+only the integration owner edits the root `Cargo.toml`/`Cargo.lock`.
+
+## Packaging the plugin
+
+`plugin/package.sh` performs a locked release build (`-j 2`), then assembles
+`plugin/target/m8s-0.1.0.tar.gz` containing:
+
+- `m8s` — the plugin binary
+- `plugin.toml` — the manifest (`name = "m8s"`, `version = "0.1.0"`)
+- `README.md`
+- `plugin-manifest.json` — generated via `m8s-plugin --print-package-manifest`
+
+The archive name and versions are hard-coded to `0.1.0` in `package.sh` and
+`plugin.toml`; bump them together when the plugin changes. Install with stock
+Mesh as shown in [Build and install](/getting-started/).
+
+## SDK pin
+
+`plugin/Cargo.toml` pins `mesh-llm-plugin` to upstream main commit
+`2809443345ea8134db62a8b433f5bb2bb5f1d123`. The real host handshake and an MCP
+status call passed against that pin; see the
+[validation checkpoint](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/V0_VALIDATION.md).
+The official `v0.78.1` release resolved to a commit outside the checked main
+tip's ancestry, so its artifacts were not accepted as main qualification —
+the worker image build contract records the qualified stock-main digest in
+[deploy/container/stock-image.json](https://github.com/Mesh-LLM/m8s-plugin/blob/main/deploy/container/stock-image.json).
+
+## What commonly goes wrong
+
+- **Mismatched versions after a bump** — `plugin.toml`, `plugin/Cargo.toml`,
+  and the archive name in `package.sh` must stay in sync.
+- **Full check failing locally but CI green** — CI excludes the known PTY and
+  ACL synthetic tests; a full unfiltered `cargo test` covers more.
+- **Lockfile drift** — builds use `--locked`; regenerate `Cargo.lock`
+  deliberately, not incidentally.
+
+## Authoritative references
+
+- CI workflow:
+  [.github/workflows/ci.yml](https://github.com/Mesh-LLM/m8s-plugin/blob/main/.github/workflows/ci.yml)
+- Check script and profiles:
+  [scripts/check](https://github.com/Mesh-LLM/m8s-plugin/blob/main/scripts/check)
+- Packaging:
+  [plugin/package.sh](https://github.com/Mesh-LLM/m8s-plugin/blob/main/plugin/package.sh)
+- Repository hygiene conventions:
+  [docs/REPOSITORY_HYGIENE.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/REPOSITORY_HYGIENE.md)
