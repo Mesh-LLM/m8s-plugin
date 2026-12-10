@@ -64,25 +64,28 @@ fn accept_and_partial_read_deadlines_cancel_allowing_same_name_reuse() {
             .kind(),
         io::ErrorKind::TimedOut
     );
-    // A connected client sends part of a frame, then stops sending. Keep it
-    // open through the timeout so broken-pipe handling cannot mask cancellation.
-    let pipe = open(&pipe_path(&name).unwrap(), deadline()).unwrap();
-    PipeIo {
-        pipe: &pipe,
-        deadline: deadline(),
-    }
-    .write_all(b"{")
-    .unwrap();
-    assert_eq!(
-        listener
-            .serve_once(Instant::now() + Duration::from_millis(200), |_| {
+    thread::scope(|scope| {
+        // After DisconnectNamedPipe, the server must rearm ConnectNamedPipe
+        // before Windows will accept another connection to this instance.
+        let server = scope.spawn(|| {
+            listener.serve_once(Instant::now() + Duration::from_secs(1), |_| {
                 panic!("partial frames cannot reach the handler")
             })
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::TimedOut
-    );
-    drop(pipe);
+        });
+        // Keep the client open through the deadline so broken-pipe handling
+        // cannot mask cancellation of the pending read.
+        let pipe = open(&pipe_path(&name).unwrap(), deadline()).unwrap();
+        PipeIo {
+            pipe: &pipe,
+            deadline: deadline(),
+        }
+        .write_all(b"{")
+        .unwrap();
+        assert_eq!(
+            server.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    });
     assert_reusable(&name, &mut listener);
 }
 

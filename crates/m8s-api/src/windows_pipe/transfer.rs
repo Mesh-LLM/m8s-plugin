@@ -2,7 +2,7 @@ use crate::{MAX_FRAME, wire::remaining};
 use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    ptr::{null, null_mut},
+    ptr::{self, null, null_mut},
     time::Instant,
 };
 use windows_sys::Win32::{
@@ -41,32 +41,35 @@ pub(super) fn run_io(
         hEvent: event.as_raw_handle(),
         ..OVERLAPPED::default()
     };
+    // Keep a raw pointer through completion. The kernel may write this storage
+    // while we wait, so creating a shared Rust reference would assert too much.
+    let overlapped = ptr::addr_of_mut!(overlapped);
     let handle = pipe.as_raw_handle();
     // SAFETY: pipe is a live overlapped handle. operation's buffers, overlapped
     // and its event remain borrowed until the pending operation finishes.
     let completed = unsafe {
         match &mut operation {
-            Operation::Connect => ConnectNamedPipe(handle, &mut overlapped),
+            Operation::Connect => ConnectNamedPipe(handle, overlapped),
             Operation::Read(buffer) => ReadFile(
                 handle,
                 buffer.as_mut_ptr(),
                 buffer.len().min(MAX_FRAME) as u32,
                 null_mut(),
-                &mut overlapped,
+                overlapped,
             ),
             Operation::Write(buffer) => WriteFile(
                 handle,
                 buffer.as_ptr(),
                 buffer.len().min(MAX_FRAME) as u32,
                 null_mut(),
-                &mut overlapped,
+                overlapped,
             ),
         }
     };
     let mut count = 0;
     if completed != 0 {
         // SAFETY: the operation completed immediately, so this reads its result only.
-        if unsafe { GetOverlappedResult(handle, &overlapped, &mut count, 0) } == 0 {
+        if unsafe { GetOverlappedResult(handle, overlapped, &mut count, 0) } == 0 {
             return Err(io::Error::last_os_error());
         }
     } else {
@@ -82,7 +85,7 @@ pub(super) fn run_io(
                         .min(u128::from(u32::MAX - 1));
                     // SAFETY: the same live overlapped operation is still pending.
                     if unsafe {
-                        GetOverlappedResultEx(handle, &overlapped, &mut count, ms as u32, 0)
+                        GetOverlappedResultEx(handle, overlapped, &mut count, ms as u32, 0)
                     } == 0
                     {
                         let error = io::Error::last_os_error();
@@ -101,8 +104,8 @@ pub(super) fn run_io(
                     // completion before the event, buffers or OVERLAPPED can drop.
                     // Cancellation can race with a completion and is not a wait.
                     unsafe {
-                        CancelIoEx(handle, &overlapped);
-                        GetOverlappedResult(handle, &overlapped, &mut count, 1);
+                        CancelIoEx(handle, overlapped);
+                        GetOverlappedResult(handle, overlapped, &mut count, 1);
                     }
                     return Err(error);
                 }
