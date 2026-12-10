@@ -1,5 +1,8 @@
 //! One bounded exchange. No path/peer authentication or mutation outcome guarantee.
-use crate::{MAX_FRAME, Request};
+use crate::{
+    MAX_FRAME, Request, encode_request,
+    wire::{invalid, remaining},
+};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
@@ -9,17 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid control frame")
-}
 fn mapped(label: &'static str, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), label)
-}
-fn remaining(deadline: Instant) -> io::Result<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "control deadline exceeded"))
 }
 fn timeout(duration: Duration) -> io::Result<PollTimeout> {
     let ms = duration
@@ -54,70 +48,11 @@ fn ready(stream: &UnixStream, interest: PollFlags, deadline: Instant) -> io::Res
         }
     }
 }
-struct RequestBuffer {
-    bytes: Vec<u8>,
-    deadline: Instant,
-}
-impl Write for RequestBuffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        remaining(self.deadline)?;
-        if bytes.len() > MAX_FRAME - self.bytes.len() {
-            return Err(invalid());
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        remaining(self.deadline).map(|_| ())
-    }
-}
-fn prepare(request: &Request, deadline: Instant) -> io::Result<Vec<u8>> {
-    remaining(deadline)?;
-    // Bound individual request strings before scanning; batches are bounded below.
-    // Raw bytes already over
-    // the frame cap cannot fit JSON; avoid scanning unbounded caller strings.
-    if matches!(request, Request::Up {tier} | Request::Scale {tier,..} if tier.len()>MAX_FRAME) {
-        return Err(invalid());
-    }
-    if let Request::ExplainTier { tier } = request
-        && !super::diagnostic_id(tier)
-    {
-        return Err(invalid());
-    }
-    if let Request::ScaleBatch { targets } = request {
-        let mut seen = std::collections::BTreeSet::new();
-        if targets.is_empty() || targets.len() > 32 {
-            return Err(invalid());
-        }
-        for target in targets {
-            if target.tier.is_empty()
-                || target.tier.len() > 64
-                || !target
-                    .tier
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                || target.replicas > 16
-                || !seen.insert(&target.tier)
-            {
-                return Err(invalid());
-            }
-        }
-    }
-    let mut buffer = RequestBuffer {
-        bytes: vec![],
-        deadline,
-    };
-    let result = serde_json::to_writer(&mut buffer, request);
-    remaining(deadline)?;
-    result.map_err(|_| invalid())?;
-    buffer.write_all(b"\n")?;
-    Ok(buffer.bytes)
-}
 pub(super) fn exchange(path: &Path, request: &Request) -> io::Result<Vec<u8>> {
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(3))
         .ok_or_else(invalid)?;
-    let bytes = prepare(request, deadline)?;
+    let bytes = encode_request(request, deadline)?;
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)
         .map_err(|e| mapped("control socket unavailable", e))?;
     let address = SockAddr::unix(path).map_err(|e| mapped("control address unavailable", e))?;
@@ -332,42 +267,6 @@ mod tests {
         }
     }
     #[test]
-    fn batch_preparation_rejects_unbounded_or_invalid_inputs_before_transport() {
-        for targets in [
-            vec![],
-            vec![
-                crate::ScaleTarget {
-                    tier: "a".into(),
-                    replicas: 1
-                };
-                33
-            ],
-            vec![crate::ScaleTarget {
-                tier: "x".repeat(MAX_FRAME + 1),
-                replicas: 1,
-            }],
-            vec![crate::ScaleTarget {
-                tier: "a".into(),
-                replicas: 17,
-            }],
-            vec![
-                crate::ScaleTarget {
-                    tier: "a".into(),
-                    replicas: 1
-                };
-                2
-            ],
-        ] {
-            assert!(
-                prepare(
-                    &Request::ScaleBatch { targets },
-                    Instant::now() + Duration::from_secs(1)
-                )
-                .is_err()
-            );
-        }
-    }
-    #[test]
     fn rejected_batch_preparation_makes_no_connection() {
         use std::{
             fs,
@@ -409,23 +308,6 @@ mod tests {
             assert_eq!(
                 listener.accept().unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
-            );
-        }
-    }
-    #[test]
-    fn explanation_preparation_is_bounded_and_path_free() {
-        for tier in [
-            "".to_string(),
-            "x".repeat(MAX_FRAME + 1),
-            "bad.id".into(),
-            "bad\n".into(),
-        ] {
-            assert!(
-                prepare(
-                    &Request::ExplainTier { tier },
-                    Instant::now() + Duration::from_secs(1)
-                )
-                .is_err()
             );
         }
     }
