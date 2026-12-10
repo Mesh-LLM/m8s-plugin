@@ -5,10 +5,12 @@ use windows_sys::Win32::{
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SetSecurityInfo,
         },
-        CreateWellKnownSid, SECURITY_ATTRIBUTES, WinWorldSid,
+        CreateWellKnownSid, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+        SECURITY_ATTRIBUTES, UNPROTECTED_DACL_SECURITY_INFORMATION, WinWorldSid,
     },
-    Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
+    Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, WRITE_DAC},
 };
 
 const CONTENT: &[u8] = b"synthetic private plan";
@@ -30,12 +32,8 @@ fn owner_sddl() -> String {
     value
 }
 
-fn fixture_file(path: &Path, dacl: &str) {
-    let owner = owner_sddl();
-    let sddl: Vec<_> = format!("O:{owner}{}", dacl.replace("{owner}", &owner))
-        .encode_utf16()
-        .chain([0])
-        .collect();
+fn security_descriptor(sddl: &str) -> LocalAllocation {
+    let sddl: Vec<_> = sddl.encode_utf16().chain([0]).collect();
     let mut descriptor = null_mut();
     // SAFETY: the SDDL is terminated, and descriptor is a writable output.
     assert_ne!(
@@ -49,7 +47,12 @@ fn fixture_file(path: &Path, dacl: &str) {
         },
         0
     );
-    let descriptor = LocalAllocation(descriptor);
+    LocalAllocation(descriptor)
+}
+
+fn fixture_file(path: &Path) {
+    let owner = owner_sddl();
+    let descriptor = security_descriptor(&format!("O:{owner}D:P(A;;FA;;;{owner})"));
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor.0,
@@ -82,9 +85,13 @@ fn fixture_file(path: &Path, dacl: &str) {
 }
 
 fn assert_refused(path: &Path) {
-    assert_eq!(
-        read_private_file(path, 1024).unwrap_err().kind(),
-        io::ErrorKind::PermissionDenied
+    let verdict = read_private_file(path, 1024);
+    assert!(
+        matches!(verdict, Err(ref error) if error.kind() == io::ErrorKind::PermissionDenied),
+        "accepted or returned an unexpected error for synthetic fixture {}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("dir")
     );
 }
 
@@ -93,7 +100,7 @@ fn protected_owner_only_file_is_read_with_a_strict_limit() {
     let temporary = tempfile::tempdir().unwrap();
     let directory = temporary.path().canonicalize().unwrap();
     let path = directory.join("launch-plan.json");
-    fixture_file(&path, "D:P(A;;FA;;;{owner})");
+    fixture_file(&path);
     assert_eq!(
         read_private_file(&path, CONTENT.len() as u64).unwrap(),
         CONTENT
@@ -135,15 +142,113 @@ fn protected_owner_only_file_is_read_with_a_strict_limit() {
 fn broad_or_unprotected_dacls_are_refused() {
     let temporary = tempfile::tempdir().unwrap();
     let directory = temporary.path().canonicalize().unwrap();
-    for (name, dacl) in [
-        ("everyone.json", "D:P(A;;FA;;;{owner})(A;;FR;;;WD)"),
-        ("system.json", "D:P(A;;FA;;;{owner})(A;;FA;;;SY)"),
-        ("unprotected.json", "D:(A;;FA;;;{owner})"),
-        ("null.json", "D:NO_ACCESS_CONTROL"),
+    for (name, dacl, protected, count) in [
+        (
+            "everyone.json",
+            Some("D:(A;;FA;;;{owner})(A;;FR;;;WD)"),
+            true,
+            Some(2),
+        ),
+        (
+            "different-principal.json",
+            Some("D:(A;;FA;;;WD)"),
+            true,
+            Some(1),
+        ),
+        (
+            "system.json",
+            Some("D:(A;;FA;;;{owner})(A;;FA;;;SY)"),
+            true,
+            Some(2),
+        ),
+        ("unprotected.json", Some("D:(A;;FA;;;{owner})"), false, None),
+        ("null.json", None, true, None),
     ] {
         let path = directory.join(name);
-        fixture_file(&path, dacl);
+        fixture_file(&path);
+        replace_dacl(&path, dacl, protected, count, name);
         assert_refused(&path);
+    }
+}
+
+fn replace_dacl(path: &Path, sddl: Option<&str>, protected: bool, count: Option<u16>, name: &str) {
+    let requested = sddl.map(|sddl| security_descriptor(&sddl.replace("{owner}", &owner_sddl())));
+    let (mut present, mut dacl, mut defaulted) = (0, null_mut(), 0);
+    if let Some(requested) = &requested {
+        // SAFETY: the descriptor is live and the output locations are writable.
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(requested.0, &mut present, &mut dacl, &mut defaulted)
+            },
+            0,
+            "{name}"
+        );
+        assert_ne!(present, 0, "{name}");
+        assert!(!dacl.is_null(), "{name}");
+    }
+    let null_dacl = dacl.is_null();
+    let file = OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .open(path)
+        .unwrap();
+    let protection = if protected {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    // SAFETY: this test owns the file handle, and the requested descriptor
+    // keeps its DACL alive. A null DACL is deliberately passed for one fixture.
+    assert_eq!(
+        unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | protection,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null(),
+            )
+        },
+        ERROR_SUCCESS,
+        "{name}"
+    );
+
+    // Check what Windows stored, as creation and inheritance can normalize DACLs.
+    let (mut stored, mut descriptor) = (null_mut(), null_mut());
+    // SAFETY: all required inputs and output locations remain live.
+    assert_eq!(
+        unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut stored,
+                null_mut(),
+                &mut descriptor,
+            )
+        },
+        ERROR_SUCCESS,
+        "{name}"
+    );
+    let descriptor = LocalAllocation(descriptor);
+    let (mut control, mut revision) = (0, 0);
+    // SAFETY: the descriptor is live and the output locations are writable.
+    assert_ne!(
+        unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) },
+        0,
+        "{name}"
+    );
+    assert_eq!(stored.is_null(), null_dacl, "{name}");
+    if !null_dacl {
+        assert_eq!(control & SE_DACL_PROTECTED != 0, protected, "{name}");
+    }
+    if let Some(count) = count {
+        assert!(!stored.is_null(), "{name}");
+        // SAFETY: the returned ACL is owned by the live descriptor.
+        assert_eq!(unsafe { (*stored).AceCount }, count, "{name}");
     }
 }
 
@@ -154,7 +259,7 @@ fn link_and_reparse_paths_are_refused() {
     let target = directory.join("real");
     fs::create_dir(&target).unwrap();
     let path = target.join("launch-plan.json");
-    fixture_file(&path, "D:P(A;;FA;;;{owner})");
+    fixture_file(&path);
     let hardlink = directory.join("alias.json");
     fs::hard_link(&path, &hardlink).unwrap();
     assert_refused(&path);
