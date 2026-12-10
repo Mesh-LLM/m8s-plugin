@@ -5,9 +5,11 @@ use m8s_core::models::ModelCatalog;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     path::Path,
 };
+
+#[cfg(windows)]
+pub mod windows_private;
 
 pub const MAX_BYTES: usize = 65_536;
 pub const MAX_TIERS: usize = 32;
@@ -627,6 +629,7 @@ fn cron_number(s: &str) -> Result<u64> {
 }
 #[cfg(unix)]
 fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
