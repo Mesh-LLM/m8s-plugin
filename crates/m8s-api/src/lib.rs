@@ -7,6 +7,8 @@ mod log_page;
 mod protocol;
 mod reload_check;
 mod validation;
+#[cfg(windows)]
+pub mod windows_pipe;
 mod wire;
 
 #[cfg(unix)]
