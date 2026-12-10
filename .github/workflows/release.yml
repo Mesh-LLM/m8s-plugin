@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - plugin/**
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Existing release tag, for example v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {name: macos-aarch64, os: macos-15, target: aarch64-apple-darwin}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.version) || github.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.98.0
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugin
+
+      - name: Build release binary
+        run: cargo build --manifest-path plugin/Cargo.toml --release --locked -j 2
+
+      - name: Test release binary
+        run: cargo test --manifest-path plugin/Cargo.toml --release --locked -j 2
+
+      - name: Package plugin
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.version || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' plugin/Cargo.toml)
+          test -n "$version"
+          grep -Fqx "version = \"$version\"" plugin/plugin.toml
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            test "v$version" = "$RELEASE_TAG"
+          fi
+          stable_archive="m8s-${{ matrix.target }}.tar.gz"
+          versioned_archive="m8s-${version}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist/m8s
+          cp plugin/target/release/m8s-plugin dist/m8s/m8s
+          cp plugin/plugin.toml dist/m8s/plugin.toml
+          cp plugin/README.md dist/m8s/README.md
+          dist/m8s/m8s --print-package-manifest > dist/m8s/plugin-manifest.json
+          tar -czf "$stable_archive" -C dist m8s
+          cp "$stable_archive" "$versioned_archive"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: m8s-${{ matrix.target }}
+          path: m8s-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.version || github.ref_name }}
+          name: ${{ github.event.inputs.version || github.ref_name }}
+          files: artifacts/*
+          fail_on_unmatched_files: true
+          overwrite_files: true

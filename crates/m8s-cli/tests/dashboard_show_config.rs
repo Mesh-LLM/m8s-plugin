@@ -96,11 +96,12 @@ fn observe(
             }
             stream.shutdown(std::net::Shutdown::Write).unwrap_or(());
             let mut byte = [0];
-            assert_eq!(
-                stream.read(&mut byte).unwrap(),
-                0,
-                "client must close each bounded observation"
-            );
+            match stream.read(&mut byte) {
+                Ok(0) => {}
+                // A timed-out client may close while the final chunk is still queued.
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                result => panic!("client must close each bounded observation: {result:?}"),
+            }
         }
         if !show || unsafe_second {
             assert_eq!(
