@@ -241,137 +241,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let Ok(mut stream) = control_io::ControlIo::new(stream, deadline) else {
                     continue;
                 };
-                let mut explain_requested = false;
-                let mut explanation = None;
-                let mut reload_check_requested = false;
-                let mut checked_candidate = None;
-                let mut config_status_requested = false;
-                let mut page_request = None;
-                let mut shutdown_requested = false;
-                let mut shutdown_complete = false;
-                let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-                    let frame = stream.read_frame()?;
-                    match serde_json::from_slice::<Request>(&frame)? {
-                        Request::Up { tier } => {
-                            let replicas = policy.as_ref().map_or(Ok(1), |p| p.up(&tier))?;
-                            store.scale(&tier, replicas)?;
-                        }
-                        Request::Scale { tier, replicas } => {
-                            let replicas = policy
-                                .as_ref()
-                                .map_or(Ok(replicas), |p| p.scale(&tier, replicas))?;
-                            store.scale(&tier, replicas)?;
-                        }
-                        Request::ScaleBatch { targets } => {
-                            let mut seen = std::collections::BTreeSet::new();
-                            if targets.is_empty() || targets.len() > 32 {
-                                return Err("batch refused".into());
-                            }
-                            for t in &targets {
-                                if t.tier.is_empty()
-                                    || t.tier.len() > 64
-                                    || !t.tier.bytes().all(|b| {
-                                        b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-                                    })
-                                    || t.replicas > 16
-                                    || !seen.insert(&t.tier)
-                                {
-                                    return Err("batch refused".into());
-                                }
-                                if let Some(p) = &policy {
-                                    p.scale(&t.tier, t.replicas)?;
-                                }
-                            }
-                            let targets: Vec<_> =
-                                targets.into_iter().map(|t| (t.tier, t.replicas)).collect();
-                            store.scale_batch(&targets)?;
-                        }
-                        Request::ExplainTier { tier } => {
-                            explain_requested = true;
-                            explanation = Some(store.explain_tier(&tier, now())?);
-                        }
-                        Request::Down {} => store.down()?,
-                        Request::ConfigStatus {} => config_status_requested = true,
-                        Request::ReloadConfig {} => {
-                            // Reuse ONLY startup-selected paths and actual whole
-                            // validation. No Store writes/provider effects; publish once, last.
-                            let candidate = reload_candidate(&options, &store)?;
-                            policy = Some(candidate);
-                        }
-                        Request::ReloadConfigCheck {} => {
-                            reload_check_requested = true;
-                            checked_candidate = Some(reload_candidate(&options, &store)?);
-                        }
-                        Request::Shutdown {} => {
-                            shutdown_requested = true;
-                            mock_shutdown::shutdown(&mut store, &mut provider, now())?;
-                            shutdown_complete = true;
-                        }
-                        Request::LogsPage { after, limit } => page_request = Some((after, limit)),
-                        Request::Status {} | Request::Logs {} => {}
-                    }
-                    Ok(())
-                })();
-                if explain_requested {
-                    let frame = explanation_frame(explanation, policy.as_ref());
-                    let _ = stream.write_all(&frame);
-                    continue;
-                }
-                if reload_check_requested {
-                    let frame = reload_check_frame(policy.as_ref(), checked_candidate.as_ref());
-                    let _ = stream.write_all(&frame);
-                    continue;
-                }
-                if config_status_requested {
-                    let frame = config_status_frame(policy.as_ref());
-                    let _ = stream.write_all(&frame);
-                    continue;
-                }
-                if let Some((after, limit)) = page_request {
-                    let frame = log_page::frame(&store, after, limit);
-                    let _ = stream.write_all(&frame);
-                    continue;
-                }
-                let snapshot = (|| -> m8sd::Result<Response> {
-                    let snapshot = store.control_snapshot()?;
-                    Ok(Response {
-                        ok: result.is_ok(),
-                        mode: "mock-only".into(),
-                        nodes: snapshot.nodes,
-                        tiers: snapshot.tiers,
-                        events: snapshot.events,
-                        error: result.err().map(|_| "control request refused".into()),
-                        secure_bootstrap: "unavailable; nodes cannot become Ready".into(),
-                    })
-                })();
-                let response = match snapshot {
-                    Ok(response) => response,
-                    Err(_) if shutdown_requested => {
-                        // Failed observation is uncertainty, never an empty
-                        // successful status or grounds to exit after an ACK.
-                        shutdown_complete = false;
-                        Response {
-                            ok: false,
-                            mode: "mock-only".into(),
-                            nodes: vec![],
-                            tiers: vec![],
-                            events: vec![],
-                            error: Some(
-                                concat!(
-                                    "mock shutdown refused; snapshot unavailable; ",
-                                    "empty fields are not absence"
-                                )
-                                .into(),
-                            ),
-                            secure_bootstrap: "unavailable; nodes cannot become Ready".into(),
-                        }
-                    }
-                    Err(_) => control_response::refusal(),
-                };
-                // Shutdown is already durable/confirmed. A disconnected client
-                // cannot undo it; all other request disconnect behavior is unchanged.
-                let frame = control_response::frame(&response);
-                let _ = stream.write_all(&frame);
+                let (response, shutdown_complete) = handle_mock_request(
+                    stream.read_frame(),
+                    &options,
+                    &mut policy,
+                    &mut store,
+                    &mut provider,
+                );
+                let _ = stream.write_all(&response);
                 if shutdown_complete {
                     return Ok(()); // Drop listener, Store and process lock; no unlink/reset.
                 }
@@ -383,6 +260,140 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 }
+fn handle_mock_request(
+    frame: std::io::Result<Vec<u8>>,
+    options: &mock_config::Options,
+    policy: &mut Option<mock_config::Policy>,
+    store: &mut Store,
+    provider: &mut Mock,
+) -> (Vec<u8>, bool) {
+    let mut explain_requested = false;
+    let mut explanation = None;
+    let mut reload_check_requested = false;
+    let mut checked_candidate = None;
+    let mut config_status_requested = false;
+    let mut page_request = None;
+    let mut shutdown_requested = false;
+    let mut shutdown_complete = false;
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let frame = frame?;
+        match serde_json::from_slice::<Request>(&frame)? {
+            Request::Up { tier } => {
+                let replicas = policy.as_ref().map_or(Ok(1), |p| p.up(&tier))?;
+                store.scale(&tier, replicas)?;
+            }
+            Request::Scale { tier, replicas } => {
+                let replicas = policy
+                    .as_ref()
+                    .map_or(Ok(replicas), |p| p.scale(&tier, replicas))?;
+                store.scale(&tier, replicas)?;
+            }
+            Request::ScaleBatch { targets } => {
+                let mut seen = std::collections::BTreeSet::new();
+                if targets.is_empty() || targets.len() > 32 {
+                    return Err("batch refused".into());
+                }
+                for t in &targets {
+                    if t.tier.is_empty()
+                        || t.tier.len() > 64
+                        || !t
+                            .tier
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        || t.replicas > 16
+                        || !seen.insert(&t.tier)
+                    {
+                        return Err("batch refused".into());
+                    }
+                    if let Some(p) = &policy {
+                        p.scale(&t.tier, t.replicas)?;
+                    }
+                }
+                let targets: Vec<_> = targets.into_iter().map(|t| (t.tier, t.replicas)).collect();
+                store.scale_batch(&targets)?;
+            }
+            Request::ExplainTier { tier } => {
+                explain_requested = true;
+                explanation = Some(store.explain_tier(&tier, now())?);
+            }
+            Request::Down {} => store.down()?,
+            Request::ConfigStatus {} => config_status_requested = true,
+            Request::ReloadConfig {} => {
+                // Reuse ONLY startup-selected paths and actual whole
+                // validation. No Store writes/provider effects; publish once, last.
+                let candidate = reload_candidate(options, store)?;
+                *policy = Some(candidate);
+            }
+            Request::ReloadConfigCheck {} => {
+                reload_check_requested = true;
+                checked_candidate = Some(reload_candidate(options, store)?);
+            }
+            Request::Shutdown {} => {
+                shutdown_requested = true;
+                mock_shutdown::shutdown(store, provider, now())?;
+                shutdown_complete = true;
+            }
+            Request::LogsPage { after, limit } => page_request = Some((after, limit)),
+            Request::Status {} | Request::Logs {} => {}
+        }
+        Ok(())
+    })();
+    if explain_requested {
+        return (explanation_frame(explanation, policy.as_ref()), false);
+    }
+    if reload_check_requested {
+        return (
+            reload_check_frame(policy.as_ref(), checked_candidate.as_ref()),
+            false,
+        );
+    }
+    if config_status_requested {
+        return (config_status_frame(policy.as_ref()), false);
+    }
+    if let Some((after, limit)) = page_request {
+        return (log_page::frame(store, after, limit), false);
+    }
+    let snapshot = (|| -> m8sd::Result<Response> {
+        let snapshot = store.control_snapshot()?;
+        Ok(Response {
+            ok: result.is_ok(),
+            mode: "mock-only".into(),
+            nodes: snapshot.nodes,
+            tiers: snapshot.tiers,
+            events: snapshot.events,
+            error: result.err().map(|_| "control request refused".into()),
+            secure_bootstrap: "unavailable; nodes cannot become Ready".into(),
+        })
+    })();
+    let response = match snapshot {
+        Ok(response) => response,
+        Err(_) if shutdown_requested => {
+            // Failed observation is uncertainty, never an empty
+            // successful status or grounds to exit after an ACK.
+            shutdown_complete = false;
+            Response {
+                ok: false,
+                mode: "mock-only".into(),
+                nodes: vec![],
+                tiers: vec![],
+                events: vec![],
+                error: Some(
+                    concat!(
+                        "mock shutdown refused; snapshot unavailable; ",
+                        "empty fields are not absence"
+                    )
+                    .into(),
+                ),
+                secure_bootstrap: "unavailable; nodes cannot become Ready".into(),
+            }
+        }
+        Err(_) => control_response::refusal(),
+    };
+    // Shutdown is already durable/confirmed. A disconnected client
+    // cannot undo it; all other request disconnect behavior is unchanged.
+    (control_response::frame(&response), shutdown_complete)
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("m8sd: {e}");
