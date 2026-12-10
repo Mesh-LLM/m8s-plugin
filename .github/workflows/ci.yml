@@ -69,8 +69,8 @@ jobs:
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           ./scripts/mock-e2e
 
-  # Cross-platform Rust checks, matching the example-plugin standard: Linux,
-  # macOS and Windows on x86-64 and ARM64 (native arm runners).
+  # The standalone plugin uses the Unix controller client. The full workspace
+  # and the mock provisioning workflow are covered by the Linux check job.
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -81,8 +81,6 @@ jobs:
           - ubuntu-latest
           - ubuntu-24.04-arm
           - macos-15
-          - windows-latest
-          - windows-11-arm
     steps:
       - uses: actions/checkout@v7
 
@@ -93,15 +91,17 @@ jobs:
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugin
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: cargo fmt --manifest-path plugin/Cargo.toml -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --manifest-path plugin/Cargo.toml --all-targets --locked -j 2 -- -D warnings
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test --manifest-path plugin/Cargo.toml --locked -j 2
 
       - name: Build
-        run: cargo build --locked
+        run: cargo build --manifest-path plugin/Cargo.toml --locked -j 2

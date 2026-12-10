@@ -1,6 +1,10 @@
 name: Release
 
 on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - plugin/**
   push:
     tags:
       - "v*"
@@ -12,7 +16,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -22,41 +26,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: linux-x86_64
-            os: ubuntu-latest
-            binary: m8s-plugin
-            plugin_binary: m8s
-            target: x86_64-unknown-linux-gnu
-            archive_ext: tar.gz
-            package: tar
-          - name: linux-aarch64
-            os: ubuntu-24.04-arm
-            binary: m8s-plugin
-            plugin_binary: m8s
-            target: aarch64-unknown-linux-gnu
-            archive_ext: tar.gz
-            package: tar
-          - name: macos-aarch64
-            os: macos-15
-            binary: m8s-plugin
-            plugin_binary: m8s
-            target: aarch64-apple-darwin
-            archive_ext: tar.gz
-            package: tar
-          - name: windows-x86_64
-            os: windows-latest
-            binary: m8s-plugin.exe
-            plugin_binary: m8s.exe
-            target: x86_64-pc-windows-msvc
-            archive_ext: zip
-            package: zip
-          - name: windows-aarch64
-            os: windows-11-arm
-            binary: m8s-plugin.exe
-            plugin_binary: m8s.exe
-            target: aarch64-pc-windows-msvc
-            archive_ext: zip
-            package: zip
+          - {name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {name: macos-aarch64, os: macos-15, target: aarch64-apple-darwin}
 
     steps:
       - name: Checkout
@@ -65,60 +37,53 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.version) || github.ref }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.98.0
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugin
 
       - name: Build release binary
-        run: cargo build --manifest-path plugin/Cargo.toml --release --locked
+        run: cargo build --manifest-path plugin/Cargo.toml --release --locked -j 2
 
       - name: Test release binary
-        run: cargo test --manifest-path plugin/Cargo.toml --release --locked
+        run: cargo test --manifest-path plugin/Cargo.toml --release --locked -j 2
 
-      - name: Package Unix archive
-        if: matrix.package == 'tar'
+      - name: Package plugin
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.version || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
-          version="${{ github.event.inputs.version || github.ref_name }}"
-          version="${version#v}"
-          stable_archive="m8s-${{ matrix.target }}.${{ matrix.archive_ext }}"
-          versioned_archive="m8s-${version}-${{ matrix.target }}.${{ matrix.archive_ext }}"
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' plugin/Cargo.toml)
+          test -n "$version"
+          grep -Fqx "version = \"$version\"" plugin/plugin.toml
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            test "v$version" = "$RELEASE_TAG"
+          fi
+          stable_archive="m8s-${{ matrix.target }}.tar.gz"
+          versioned_archive="m8s-${version}-${{ matrix.target }}.tar.gz"
           mkdir -p dist/m8s
-          cp "plugin/target/release/${{ matrix.binary }}" "dist/m8s/${{ matrix.plugin_binary }}"
+          cp plugin/target/release/m8s-plugin dist/m8s/m8s
           cp plugin/plugin.toml dist/m8s/plugin.toml
           cp plugin/README.md dist/m8s/README.md
-          "plugin/target/release/${{ matrix.binary }}" --print-package-manifest > dist/m8s/plugin-manifest.json
+          dist/m8s/m8s --print-package-manifest > dist/m8s/plugin-manifest.json
           tar -czf "$stable_archive" -C dist m8s
           cp "$stable_archive" "$versioned_archive"
-
-      - name: Package Windows archive
-        if: matrix.package == 'zip'
-        shell: pwsh
-        run: |
-          $version = "${{ github.event.inputs.version || github.ref_name }}".TrimStart("v")
-          $stableArchive = "m8s-${{ matrix.target }}.${{ matrix.archive_ext }}"
-          $versionedArchive = "m8s-$version-${{ matrix.target }}.${{ matrix.archive_ext }}"
-          New-Item -ItemType Directory -Force -Path dist/m8s | Out-Null
-          Copy-Item "plugin/target/release/${{ matrix.binary }}" "dist/m8s/${{ matrix.plugin_binary }}"
-          Copy-Item plugin/plugin.toml "dist/m8s/plugin.toml"
-          Copy-Item plugin/README.md "dist/m8s/README.md"
-          & "plugin/target/release/${{ matrix.binary }}" --print-package-manifest > "dist/m8s/plugin-manifest.json"
-          Compress-Archive -Path "dist/m8s" -DestinationPath $stableArchive
-          Copy-Item $stableArchive $versionedArchive
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: m8s-${{ matrix.target }}
-          path: |
-            m8s-*.tar.gz
-            m8s-*.zip
+          path: m8s-*.tar.gz
           if-no-files-found: error
 
   publish:
     name: Publish GitHub release
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
     needs: build
     runs-on: ubuntu-latest
     steps:

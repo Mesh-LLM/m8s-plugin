@@ -29,6 +29,10 @@ Mesh uses plugin IPC/MCP. They share the operation implementation rather than
 separate rental logic. Raw controller errors and private files are never returned.
 
 Build: `cargo build --manifest-path plugin/Cargo.toml --locked -j2`.
+Release builds cover Linux x86-64 and ARM64 and Apple Silicon macOS. Windows
+support requires a port of the local controller IPC and its Unix socket and
+file ownership checks.
+
 Package: `sh plugin/package.sh`, then install with stock Mesh:
 
 ```sh
