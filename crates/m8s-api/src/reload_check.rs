@@ -1,8 +1,12 @@
 //! Check-only prospective admission snapshot contract.
 use crate::validation::{config_status_error, valid_bounds};
-use crate::{ConfigTierBounds, MAX_FRAME, Request, client};
+use crate::{ConfigTierBounds, MAX_FRAME};
+#[cfg(unix)]
+use crate::{Request, client};
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path};
+use std::io;
+#[cfg(unix)]
+use std::path::Path;
 /// Check-only projected admission bounds, not whole configuration equality or a permit.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +60,7 @@ pub fn decode_reload_check(frame: &[u8]) -> io::Result<ReloadCheckResponse> {
     }
     Ok(r)
 }
+#[cfg(unix)]
 pub fn call_reload_check(path: &Path) -> io::Result<ReloadCheckResponse> {
     decode_reload_check(&client::exchange(path, &Request::ReloadConfigCheck {})?)
 }
@@ -63,6 +68,7 @@ pub fn call_reload_check(path: &Path) -> io::Result<ReloadCheckResponse> {
 #[cfg(test)]
 mod reload_check_tests {
     use super::*;
+    use crate::Request;
     use serde_json::json;
     #[test]
     fn strict_request_and_projected_response() {

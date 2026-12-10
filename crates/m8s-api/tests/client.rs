@@ -1,4 +1,6 @@
 //! Own finite synthetic Unix peers only; no daemon/provider or peer-trust claims.
+#![cfg(unix)]
+
 use m8s_api::*;
 use serde_json::{Value, json};
 use std::{

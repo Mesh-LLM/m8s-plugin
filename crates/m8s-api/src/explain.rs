@@ -1,8 +1,12 @@
 //! Stored launch-gate observations, never a launch permit.
 use crate::validation::{config_status_error, diagnostic_id, valid_bounds};
-use crate::{ConfigTierBounds, MAX_FRAME, Request, client};
+use crate::{ConfigTierBounds, MAX_FRAME};
+#[cfg(unix)]
+use crate::{Request, client};
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path};
+use std::io;
+#[cfg(unix)]
+use std::path::Path;
 /// Stored phase metadata, NOT runtime/certificate evidence.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +118,7 @@ pub fn decode_explain_tier(frame: &[u8]) -> io::Result<ExplainTierResponse> {
     }
     Ok(r)
 }
+#[cfg(unix)]
 pub fn call_explain_tier(path: &Path, tier: &str) -> io::Result<ExplainTierResponse> {
     if !diagnostic_id(tier) {
         return Err(io::Error::new(
@@ -137,6 +142,7 @@ pub fn call_explain_tier(path: &Path, tier: &str) -> io::Result<ExplainTierRespo
 #[cfg(test)]
 mod explanation_tests {
     use super::*;
+    use crate::Request;
     use serde_json::json;
     fn good() -> serde_json::Value {
         json!({"schema":"m8s.explain-tier/v1","mode":"mock-only","scope":"stored-launch-gates-only","ok":true,"error":null,"readiness":"not-assessed","provider_currentness":"not-assessed","authorization":"not-assessed","configured":true,"configured_tier":{"id":"t","min":0,"max":2},"data":{"tier":"t","evaluated_at":3600,"desired":null,"stored_node_count":0,"stored_deleting_count":0,"stored_phases":[],"launches_after_cutoff":0,"future_attempt_present":false,"launch_rate_available":true,"rate_limit":3,"window_seconds":3600,"cutoff_exclusive":0}})

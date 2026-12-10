@@ -1,6 +1,12 @@
 # Local control protocol clients
 
-All four public call functions use one private exchange with one absolute
+The wire types, frame reader, bounded request encoder and response decoders
+compile on Windows x86-64 and ARM64. The request encoder accepts an absolute
+deadline so a caller can share its time budget with transport I/O. Windows
+controller operation still needs an authenticated local transport and the
+controller's file and process security checks.
+
+On Unix, the public call functions use one private exchange with one absolute
 three-second connect/write/read deadline, starting before bounded request
 serialization. The complete request plus newline must fit MAX_FRAME (65536 bytes)
 before any connection. A bounded socket2 connect is followed by one nonblocking
@@ -25,6 +31,5 @@ unrelated transport failures.
 Public imports remain at the crate root. Private `protocol` holds legacy envelopes
 and request tags; `log_page`, `config_status`, `reload_check`, and `explain` group
 each observation contract with its decoder/client wrapper and contract tests.
-Private `validation` shares existing field checks. Root `read_frame`/`call` retain
-legacy framing/decoding; private `client` still owns the single bounded exchange.
-This organization adds no public module paths or validation/transport authority.
+Private `validation` shares existing field checks. Private `wire` provides
+portable framing and request encoding. Private `client` owns the Unix exchange.

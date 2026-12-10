@@ -105,3 +105,36 @@ jobs:
 
       - name: Build
         run: cargo build --manifest-path plugin/Cargo.toml --locked -j 2
+
+  windows-protocol:
+    name: Control protocol (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+
+      - name: Verify native Rust host
+        shell: pwsh
+        run: |
+          if ((rustc -vV) -cnotcontains 'host: ${{ matrix.target }}') {
+            throw 'Expected the Rust compiler for this runner architecture'
+          }
+
+      - name: Test control protocol
+        run: cargo test -p m8s-api --locked -j 2
+
+      - name: Lint control protocol
+        run: cargo clippy -p m8s-api --all-targets --locked -j 2 -- -D warnings

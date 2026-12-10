@@ -1,8 +1,12 @@
 //! Active Mock admission snapshot contract, not execution authority.
+use crate::MAX_FRAME;
 use crate::validation::{config_status_error, valid_bounds};
-use crate::{MAX_FRAME, Request, client};
+#[cfg(unix)]
+use crate::{Request, client};
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path};
+use std::io;
+#[cfg(unix)]
+use std::path::Path;
 /// Active Mock admission bounds only; not desired state or execution authority.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +26,7 @@ pub struct ConfigStatusResponse {
     pub configured: bool,
     pub tiers: Vec<ConfigTierBounds>,
 }
+#[cfg(unix)]
 pub fn call_config_status(path: &Path) -> io::Result<ConfigStatusResponse> {
     decode_config_status(&client::exchange(path, &Request::ConfigStatus {})?)
 }
@@ -53,7 +58,7 @@ pub fn decode_config_status(frame: &[u8]) -> io::Result<ConfigStatusResponse> {
 }
 #[cfg(test)]
 mod config_status_tests {
-    use super::*;
+    use crate::Request;
     #[test]
     fn strict_path_free_config_status_tag() {
         assert_eq!(
