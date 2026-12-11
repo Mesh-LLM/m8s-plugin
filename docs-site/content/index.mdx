@@ -1,0 +1,123 @@
+---
+title: Overview
+description: The experimental m8s plugin rents one bounded GPU instance and attaches a stock Mesh worker to a selected mesh.
+---
+
+# Introducing the m8s plugin
+
+The `m8s` plugin is an experimental external [Mesh](https://github.com/Mesh-LLM/mesh-llm)
+plugin backed by a Rust controller: together they rent **one bounded GPU
+instance** from [Vast.ai](https://vast.ai) and attach a stock Mesh worker node
+to your selected mesh using that mesh's join token. The plugin exposes this as
+a `compute` MCP tool speaking the versioned `m8s.operator/v0` interface —
+`offers`, `quote`, `launch`, `status`, and `remove` — plus a legacy read-only
+controller `status` tool. A one-minute demo of the accepted run is in the
+repository README ([recording](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/assets/qwen27-demo.mp4)).
+
+Token-only v0 is explicit about its trust model: the join token supplies
+**connection information, not an owner-issued worker certificate**. Use a mesh
+whose admission policy permits the worker and whose operator accepts the
+provider's access to worker memory and inference data. No admission policy is
+silently disabled; certified worker admission is tracked in
+[issue #1](https://github.com/Mesh-LLM/m8s-plugin/issues/1).
+
+## Status: experimental, single-rental v0
+
+This repository is work in progress. The pinned stock-Mesh v0 workflow passed
+one real rental — actual inference, an app conversation, and independently
+confirmed cleanup — recorded in
+[V0_ACCEPTANCE.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/V0_ACCEPTANCE.md).
+That is evidence for exactly one bounded run against one pinned SDK revision,
+not a supported product. Treat the whole stack as experimental.
+
+## Why would I use it?
+
+Renting a GPU for a mesh normally means a script that fires `CREATE` first and
+cleans up later, if at all. The m8s controller refuses launch effects until
+durable guarantees exist first:
+
+1. **Durable launch intent** is recorded before `CREATE` and is never reset by
+   a tool call — retries cannot silently start a second rental.
+2. **Cumulative accounting** reconciles prior spending and rejects quotes whose
+   full reserve exceeds the selected plan.
+3. **Bounded runtime and independent exact-resource destruction** are armed
+   before launch; removal requires matching provider-confirmed absence, and
+   failed or unsettled attempts retain their reservations.
+
+Tool arguments can never supply credentials, token values, executable paths, or
+policy overrides — everything binding comes from the operator-selected private
+plan and environment.
+
+## The shortest useful example
+
+Build the controller and plugin, then package and install into stock Mesh:
+
+```sh
+cargo build --locked -j2 -p m8s-cli --features prototype-vast
+cargo build --manifest-path plugin/Cargo.toml --locked -j2
+sh plugin/package.sh
+mesh-llm plugins install --archive plugin/target/m8s-0.1.0.tar.gz --name m8s --version 0.1.0
+```
+
+Enable the installed plugin in the selected stock Mesh config:
+
+```toml
+[[plugin]]
+name = "m8s"
+enabled = true
+```
+
+Export `M8S_CLI` (the absolute controller executable) and `M8S_V0_PLAN` (a
+private token-only launch plan) before starting that host. Then request
+compute through the host — the `compute` tool accepts exactly one operation:
+
+```json
+{"operation":"offers"}
+{"operation":"quote","offer_id":123,"machine_id":456}
+{"operation":"launch","quote_id":"value returned by a fresh quote"}
+{"operation":"status"}
+{"operation":"remove"}
+```
+
+Poll `status` for actual canary verification, and use `remove` to request
+cleanup; wait for provider-confirmed removal. See
+[Build and install](/getting-started/) and
+[Prepare the private plan](/getting-started/plan/) for the full walk-through.
+
+## What the plugin does internally
+
+- `plugin/src/operator.rs` implements all five operations once. The Mesh MCP
+  surface and the desktop's local `--request` adapter share that single
+  implementation rather than separate rental logic.
+- Each operation shells out to the separately configured controller executable
+  (`m8s prototype …`) with arguments derived only from the private plan and
+  environment; the plugin never accepts them from tool calls.
+- Attempt state lives as small mode-0600 JSON files in a private control
+  directory: quotes, the consumed launch intent, a down-request marker.
+- `status` projects readiness from those files plus a live re-check that the
+  selected mesh and node are unchanged. In token mode `certificate_verified`
+  is always `false`; readiness is never implied from an offer, quote, or
+  running worker alone.
+
+[Architecture](/architecture/) covers the safety model and verification gates.
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `plugin/` | The Mesh plugin: `plugin.toml`, the `m8s.operator/v0` implementation, and `package.sh`. |
+| `crates/` | The controller workspace: `m8s-cli` (CLI, dashboard, secrets), `m8s-core` (policy, queue, models), `m8s-provider` (Vast/local/mock), `m8sd`, `m8s-config`, `m8s-api`, `m8s-agent`, `m8s-bootstrap`, `m8s-secrets`. |
+| `deploy/container/` | Stock worker image build contract, provisioning, release, and qualification scripts. |
+| `docs/` | Runbooks, decision records, validation and acceptance evidence — the source of record. |
+| `scripts/check` | Formatting, tests, and Clippy with selectable test profiles. |
+| `tools/vast-preflight/` | Read-only provider preflight and watchdog helpers. |
+| `qualification/` | Bootstrap qualification harness. |
+| `vendor/mesh-llm-identity/` | Vendored identity crate with recorded upstream provenance. |
+
+## Learn
+
+- [Build and install](/getting-started/)
+- [Prepare the private plan](/getting-started/plan/)
+- [The `compute` operations](/operations/)
+- [Architecture and safety model](/architecture/)
+- [Building and checking](/releasing/)
