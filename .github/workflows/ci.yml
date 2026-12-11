@@ -138,3 +138,9 @@ jobs:
 
       - name: Lint control protocol
         run: cargo clippy -p m8s-api --all-targets --locked -j 2 -- -D warnings
+
+      - name: Test private file validation
+        run: cargo test -p m8s-config --lib --locked -j 2 windows_private::tests
+
+      - name: Lint private file validation
+        run: cargo clippy -p m8s-config --all-targets --locked -j 2 -- -D warnings
