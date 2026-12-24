@@ -151,6 +151,45 @@ class Provision(unittest.TestCase):
                 self.assertEqual(channel.sendall.call_args_list, expected)
                 self.assertEqual(list(P.SSHD.iterdir()), [marker] if consumed else [])
 
+    @mock.patch.object(P.socket, 'SO_PEERCRED', 17, create=True)
+    def test_native_nebius_retirement_has_no_credential_exchange(self):
+        native = P.sshd_config(nebius=True)
+        self.assertIn('AuthorizedKeysFile none', native)
+        self.assertIn('vast_provision.py receive-nebius', native)
+        stock = P.sshd_config(stock=True, nebius=True)
+        self.assertIn('AuthorizedKeysFile /run/m8s-sshd/authorized_keys', stock)
+        self.assertIn('token_provision.py receive-nebius', stock)
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(P, 'SSHD', Path(root)):
+            for name in ('handoff', 'authorized_keys', 'host_key', 'host_key.pub'):
+                (P.SSHD / name).touch()
+            listener = mock.Mock()
+            listener.poll.return_value = None
+            listener.wait.return_value = 0
+            channel = mock.Mock()
+            channel.getsockopt.return_value = struct.pack('3i', 123, P.UID, P.GID)
+            def acknowledged(value):
+                listener.wait.assert_called_once_with(timeout=5)
+                self.assertEqual(list(P.SSHD.iterdir()), [])
+                self.assertEqual(value, b'\x01')
+            channel.sendall.side_effect = acknowledged
+            P.handoff(listener, channel, None)
+            channel.sendall.assert_called_once()
+            channel.recv.assert_not_called()
+
+    @mock.patch.object(P.socket, 'socket')
+    def test_native_nebius_never_reads_frame_before_retirement(self, sock):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(P, 'ROOT', Path(root)), \
+                mock.patch.object(P.os, 'geteuid', return_value=P.UID), \
+                mock.patch.dict(P.os.environ, SSH_ORIGINAL_COMMAND='provision-v1'), \
+                mock.patch.object(P.signal, 'alarm'), mock.patch.object(P, 'nebius_packet') as packet:
+            channel = sock.return_value.__enter__.return_value
+            channel.recv.return_value = b''
+            with self.assertRaises(ValueError):
+                P.receive_nebius()
+            channel.connect.assert_called_once_with(str(P.SSHD / 'handoff'))
+            packet.assert_not_called()
+            self.assertFalse((P.ROOT / 'provision-consumed').exists())
+
     def test_tcp_policy_preserves_dynamic_inference_without_ssh_or_plain_http(self):
         ports = dict(P.tcp_permissions('32768 60999'))
         for port in (22, 80, 2222, 2375, 8080, 8888, 32767, 61000):

@@ -17,3 +17,4 @@ for check in worker_policy provision_runtime node_inputs stock_status; do
 done
 docker run --rm --network none "$image" /checks/qualify_stock_status.py --nebius
 docker run --rm --network none "$image" /checks/qualify_worker_policy.py --cuda-task
+docker run --rm --network none "$image" /checks/qualify_provision_runtime.py --nebius

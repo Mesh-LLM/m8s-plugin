@@ -75,11 +75,10 @@ def sync_directory(path):
 
 
 def sshd_config(*, stock=False, nebius=False):
-    # Stock v0 polls status over fresh authenticated SSH connections. Only
-    # certified nodes transfer the instance credential and retire SSH on claim.
-    if stock or nebius:
+    # Only stock v0 needs fresh SSH sessions for status polling.
+    if stock:
         authorization = 'AuthorizedKeysFile /run/m8s-sshd/authorized_keys'
-        receiver = 'token_provision.py' if stock else 'vast_provision.py'
+        receiver = 'token_provision.py'
     else:
         authorization = ('AuthorizedKeysFile none\n'
                          'AuthorizedKeysCommand /usr/bin/python3 -I /usr/local/lib/m8s/vast_provision.py authorize\n'
@@ -151,6 +150,8 @@ def handoff(listener, channel, credential):
     for name in ('handoff', 'authorized_keys', 'host_key', 'host_key.pub'):
         (SSHD / name).unlink()
     channel.sendall(b'\x01')
+    if credential is None:
+        return  # Native Nebius receives its bearer only through SSH stdin.
     # Only the protected agent requests the credential. An invalid SSH frame
     # closes the channel without requesting anything.
     channel.settimeout(95)
@@ -204,6 +205,7 @@ def serve(*, stock=False, nebius=False):
         require('CONTAINER_API_KEY' not in os.environ)
     else:
         require(instance.isascii() and instance.isdecimal() and 0 < int(instance) < 2**64)
+    credential = None
     if stock or nebius:
         os.environ.pop('CONTAINER_API_KEY', None)
     else:
@@ -233,7 +235,7 @@ def serve(*, stock=False, nebius=False):
     sync_directory(ROOT)
     sync_directory(SSHD)
     print('M8S_PROVISION_HOST_KEY_V1 ' + host, flush=True)
-    if stock or nebius:
+    if stock:
         os.execve('/usr/sbin/sshd', ['/usr/sbin/sshd', '-D', '-e', '-f', str(SSHD / 'sshd_config')],
                   {'PATH': '/usr/bin:/bin'})
     supervise(credential)
@@ -389,6 +391,11 @@ def receive_nebius():
     require(os.geteuid() == UID and os.environ.get('SSH_ORIGINAL_COMMAND') == 'provision-v1')
     # Bound incomplete framing without putting any secret bytes in argv/logs.
     signal.alarm(90)
+    # The privileged broker stops only its own sshd master. Keep the
+    # original SSH input intact for the exact frame and agent bearer.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        channel.connect(str(SSHD / 'handoff'))
+        require(channel.recv(1) == b'\x01')
     write_new(ROOT / 'provision-consumed', b'consumed\n')
     sync_directory(ROOT)
     instance = (ROOT / 'instance-id').read_text()

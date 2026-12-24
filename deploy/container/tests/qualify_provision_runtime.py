@@ -2,13 +2,14 @@
 import errno
 import socket
 import subprocess
+import sys
 import time
 
 from qualify_ssh import ADDRESS, ENV, HOME, SSHD, check, provision_server
 
 
 def main():
-    with provision_server(test_refusals=True) as (server, args):
+    with provision_server(test_refusals=True, nebius='--nebius' in sys.argv) as (server, args):
         # Keep the original session open while testing the retired listener.
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=ENV) as session:
