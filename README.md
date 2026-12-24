@@ -61,7 +61,9 @@ check confirmed no instances or volumes remained. See [live acceptance](docs/V0_
 The published `v0.78.1` release commit is not an ancestor of this checked main tip;
 its downloaded artifacts are not being relabeled as a main build.
 
-The old certified prototype remains in source for compatibility and comparison.
+The separate [owner-certified Qwen3.8 demo](docs/QWEN38_DEMO.md) pins the
+hardened Vast worker. Use its plan with the certified controller only.
+The stock plugin requires a worker that supports `join-v0`.
 See [P001](docs/decisions/P001-secure-admission.md), the
 [v0 design](docs/V0_TOKEN_JOIN.md), and [repository hygiene](docs/REPOSITORY_HYGIENE.md).
 Operational receipts were preserved privately and removed from the current tree.
