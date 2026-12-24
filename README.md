@@ -33,9 +33,10 @@ No admission policy is silently disabled. Certified admission is tracked in
   attempts retain their reservations; stopped instances are not destroyed.
 
 The [Nebius qualification command](tools/nebius-smoke/README.md#stock-mesh-qualification)
-is an experimental operator path for one B300 or RTX PRO 6000. A [live token-only
-run](docs/NEBIUS_QUALIFICATION.md) verified inference and teardown. The
-hardened worker joined the mesh but reported zero GPUs.
+is an experimental operator path for one B300 or RTX PRO 6000. The [revised worker](docs/NEBIUS_QUALIFICATION.md#revised-worker-live-result)
+passed token-only Qwen inference and verified teardown on a UK South 2
+RTX PRO 6000 with Landlock enabled. This workflow removes the VM after
+the canary and leaves interactive bookings disabled.
 
 ## Build and configuration
 

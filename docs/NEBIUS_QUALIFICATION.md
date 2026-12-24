@@ -1,13 +1,52 @@
 # Nebius token-only qualification, 2026-12-24
 
-The [hardened worker retest](#hardened-worker-retest) failed GPU
-qualification despite a successful diagnostic response. The following
-earlier UK South 2 RTX PRO 6000 run completed through the plugin operator.
-The owner verified inference and removal. The worker used in that run
-predates the isolation changes on canonical main at `d5ada16`. Release
-acceptance remains open.
+## Revised worker live result
 
-## Verified path
+**Passed on one RTX PRO 6000 in UK South 2.** The operator at `05cc592`
+used the stock Mesh v0.80.0 client and the locally exported amd64 worker
+with the [revised task policy](#worker-policy-revision). The exact pins
+below distinguish the tested worker from the certified Vast image and
+the earlier Nebius attempts.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Worker image config | `fbdb578bbe71d4872119a5ea5cbd0d9762737e69a3fa291f901946969aa0eae6` |
+| Private Docker export | `f3cb276fa6792bd2a015452a90f4c5ed523bffbebac66804825aabf2e1bef2b9` |
+| Qwen 3.8 27B UD-Q4_K_M GGUF | `322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482` |
+| 156-byte assistant answer | `5f489b7a2990ff15402d403a0b20233a69d2320aabe63e142456ff8c501d4b7e` |
+
+The host selected exactly one GPU by UUID. Under the worker UID both
+baseline and Landlock-restricted probes opened the GPU devices, matched
+the UUID and created and released a CUDA primary context. The model-free
+owner saw a single connected peer reporting one GPU and 101.97 GB of VRAM.
+A process in that worker container held at least 8192 MiB of GPU memory.
+The owner discovered the revision-pinned alias, matched the completion
+model to the hosted name and received one finished, nonempty assistant
+answer. An independent read matched the authenticated VM serial markers
+to the image, GGUF and hosted name in the receipt.
+
+The detached reaper acknowledged the plan before CREATE. Nebius completed
+deletion at 18:37:06 UTC. The matching cleanup receipt covers one VM, one
+managed disk and two IPs. An independent scan at 18:37:19 UTC found zero
+instances, disks and allocations in US North 1, US Central 1 and UK South 2.
+All eight attempts have completed deletion operations and no remaining
+provisioning private keys. The plugin returned `inference_verified` and
+`provider_confirmed_removed` true, with `certificate_verified` and `ready`
+false. This establishes one-shot token-only inference on this image.
+
+This eighth attempt reserved $1.25. The 425 seconds from CREATE completion
+to DELETE submission plus storage give an estimate of $0.21. Pricing the
+full 581 seconds through confirmed absence plus a rounding second gives
+$0.29. Across all eight attempts, the reservations total $13.75 and the
+corresponding estimates are $1.15 and $2.72. The estimates use the rates
+and methodology below. Final provider billing is unconfirmed.
+
+## Earlier qualification history
+
+The first five attempts predate the worker isolation changes on
+canonical main at `d5ada16`. Their evidence is preserved separately below.
+
+### Earlier verified path
 
 The plugin's private [qualification plan](../plugin/README.md#nebius-gpu-qualification)
 selected an isolated, model-free Mesh v0.80.0 client. The operator checked
@@ -125,12 +164,7 @@ reproduced the prior denial and verified thread naming after exec under the
 new rule. Writes to the parent process, ordinary files outside the worker
 home and disallowed TCP operations remained blocked.
 
-## Remaining gates
-
-The local six-layer export has config SHA-256
-`fbdb578bbe71d4872119a5ea5cbd0d9762737e69a3fa291f901946969aa0eae6`.
-Verify the revised policy on a real GPU. Keep the matching device UUID,
-GPU residency, model digest and owner completion gates in place.
+## Scope limits
 
 The workflow performs one canary and tears down immediately. Interactive
 bookings and certified admission remain open. The experimental native agent
