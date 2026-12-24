@@ -18,6 +18,14 @@ class TokenProvisionTests(unittest.TestCase):
     def frame(self, config=None, token=b'synthetic-token'):
         data=json.dumps(config or self.config()).encode()
         return target.MAGIC+struct.pack('>I',len(data))+data+struct.pack('>I',len(token))+token
+    def test_nebius_requires_full_vm_id_and_explicit_mode(self):
+        frame = self.frame(dict(self.config(), instance_id='computeinstance-vm1'))
+        self.assertEqual(target.packet(io.BytesIO(frame), True)[0]['instance_id'], 'computeinstance-vm1')
+        for payload, mode in [(frame, False), (self.frame(), True),
+                              (self.frame(dict(self.config(), instance_id='computeinstance-../bad')), True)]:
+            with self.assertRaises(ValueError):
+                target.packet(io.BytesIO(payload), mode)
+
     def test_token_only_travels_in_private_frame(self):
         config,token=target.packet(io.BytesIO(self.frame()))
         self.assertEqual(token,b'synthetic-token')

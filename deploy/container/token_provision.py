@@ -7,6 +7,7 @@ Mesh stdout/stderr are suppressed because they may contain an invite.
 """
 import json
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -25,14 +26,18 @@ class WorkerStopped(Exception):
 
 
 
-def packet(stream):
+def packet(stream, nebius=False):
     common.require(common.exact(stream, len(MAGIC)) == MAGIC)
     size = struct.unpack('>I', common.exact(stream, 4))[0]
     common.require(0 < size <= 8192)
     config = json.loads(common.exact(stream, size), object_pairs_hook=common.unique)
     common.require(type(config) is dict and set(config) == FIELDS)
     common.require(config['schema'] == 'm8s.token-join/v0')
-    common.require(type(config['instance_id']) is int and 0 < config['instance_id'] < 2**64)
+    instance = config['instance_id']
+    if nebius:
+        common.require(type(instance) is str and re.fullmatch(r'computeinstance-[a-zA-Z0-9-]{1,112}', instance))
+    else:
+        common.require(type(instance) is int and 0 < instance < 2**64)
     common.require(type(config['lifetime_seconds']) is int and 1 <= config['lifetime_seconds'] <= 1500)
     common.require(config['model'] == common.QWEN38_MODEL_REF)
     for field, sizes in [('image_sha256', (64,)), ('mesh_id', (16, 32, 64))]:
@@ -98,7 +103,7 @@ def recoverable_download(status):
                 'runtime_error_memory', 'runtime_error_native')))
 
 
-def receive():
+def receive(nebius=False):
     if os.environ.get('SSH_ORIGINAL_COMMAND') == 'status-v0':
         common.require(os.geteuid() == common.UID)
         print(json.dumps(token_status.read(common.ROOT)), flush=True)
@@ -107,7 +112,7 @@ def receive():
     signal.alarm(30)
     common.write_new(common.ROOT / 'provision-consumed', b'token-join-v0\n')
     common.sync_directory(common.ROOT)
-    config, token = packet(sys.stdin.buffer)
+    config, token = packet(sys.stdin.buffer, nebius)
     common.require(str(config['instance_id']) == (common.ROOT / 'instance-id').read_text())
     common.write_new(common.ROOT / 'join-token', token)
     del token
@@ -188,11 +193,12 @@ def receive():
 
 if __name__ == '__main__':
     try:
-        common.require(len(sys.argv) == 2 and sys.argv[1] in ('serve', 'receive'))
-        if sys.argv[1] == 'serve':
-            common.serve('token_provision.py')
+        common.require(len(sys.argv) == 2 and sys.argv[1] in ('serve', 'receive', 'serve-nebius', 'receive-nebius'))
+        action, _, provider = sys.argv[1].partition('-')
+        if action == 'serve':
+            common.serve('token_provision.py', nebius=provider == 'nebius')
         else:
-            receive()
+            receive(nebius=provider == 'nebius')
     except Exception:
         print('Token worker stopped; owner cleanup remains required', file=sys.stderr)
         sys.exit(1)

@@ -11,8 +11,11 @@ import tempfile
 import time
 import uuid
 
-if len(sys.argv) not in (2,4):
-    raise SystemExit('Usage: qualify_stock_ssh.py IMAGE [cancel|deadline PRIVATE_EPHEMERAL_TARGET]')
+if len(sys.argv) - int("--nebius" in sys.argv) not in (2,4):
+    raise SystemExit('Usage: qualify_stock_ssh.py [--nebius] IMAGE [cancel|deadline PRIVATE_EPHEMERAL_TARGET]')
+nebius = '--nebius' in sys.argv
+if nebius:
+    sys.argv.remove('--nebius')
 image = sys.argv[1]
 mode = sys.argv[2] if len(sys.argv)>2 else 'refusal'
 if mode not in ('refusal','cancel','deadline'): raise SystemExit('Unknown check')
@@ -44,10 +47,11 @@ try:
     checked(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(root/'client')])
     pub = ' '.join((root/'client.pub').read_text().split()[:2])
     checked(['docker', 'network', 'create', '--internal', network])
+    instance = 'computeinstance-synthetic' if nebius else 424242
+    options = [image, 'serve-nebius'] if nebius else ['-e', 'CONTAINER_API_KEY=synthetic-instance-only', image]
     checked(['docker', 'run', '-d', '--platform', 'linux/amd64', '--name', name,
              '--network', network,
-             '-e', 'M8S_PROVISION_SSH_KEY='+pub, '-e', 'CONTAINER_ID=424242',
-             '-e', 'CONTAINER_API_KEY=synthetic-instance-only', image], timeout=60)
+             '-e', 'M8S_PROVISION_SSH_KEY='+pub, '-e', 'CONTAINER_ID='+str(instance), *options], timeout=60)
     port = '2222'
     host = None
     for _ in range(60):
@@ -73,7 +77,7 @@ try:
         if mode != 'refusal' and command == 'join-v0' and known == 'known-hosts' and not exists('provision-consumed'):
             child = subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             child.stdin.write(frame); child.stdin.close(); child.stdin=None
-            probe = "from pathlib import Path\nimport json\npids={}\nfor p in Path('/proc').glob('[0-9]*/cmdline'):\n try: a=p.read_bytes().split(b'\\0')\n except FileNotFoundError: continue\n if b'/opt/mesh/mesh-llm' in a: pids['worker']=int(p.parent.name)\n if b'/usr/local/lib/m8s/token_provision.py' in a and b'receive' in a: pids['supervisor']=int(p.parent.name)\nprint(json.dumps(pids))"
+            probe = "from pathlib import Path\nimport json\npids={}\nfor p in Path('/proc').glob('[0-9]*/cmdline'):\n try: a=p.read_bytes().split(b'\\0')\n except FileNotFoundError: continue\n if b'/opt/mesh/mesh-llm' in a: pids['worker']=int(p.parent.name)\n if b'/usr/local/lib/m8s/token_provision.py' in a and (b'receive' in a or b'receive-nebius' in a): pids['supervisor']=int(p.parent.name)\nprint(json.dumps(pids))"
             try:
                 for _ in range(30):
                     pids=json.loads(checked(['docker','exec',name,'python3','-c',probe]))
@@ -99,7 +103,7 @@ try:
     result['wrong_host_rejected_before_consumption'] = wrong.returncode == 255 and not exists('provision-consumed')
     denied = ssh('known-hosts', 'uname', b'not-a-token')
     result['unapproved_command_rejected_before_consumption'] = denied.returncode != 0 and not exists('provision-consumed')
-    config = {'schema':'m8s.token-join/v0','instance_id':424242,'image_sha256':'a'*64,
+    config = {'schema':'m8s.token-join/v0','instance_id':instance,'image_sha256':'a'*64,
               'model':'unsloth/Qwen3.8-27B-GGUF@4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-Q4_K_M.gguf',
               'mesh_id':'b'*32,'lifetime_seconds':3}
     data = json.dumps(config, separators=(',',':')).encode()
@@ -139,13 +143,16 @@ except Exception as error:
 finally:
     run(['docker','rm','-f',name+'-client'])
     run(['docker','rm','-f',name+'-status'])
-    (root/'container-log.txt').write_bytes(run(['docker','logs',name]).stdout)
-    (root/'container-state.txt').write_bytes(run(['docker','inspect','--format','{{json .State}} {{json .NetworkSettings.Ports}} {{json .HostConfig.PortBindings}}',name]).stdout)
+    try:
+        (root/'container-log.txt').write_bytes(run(['docker','logs',name]).stdout)
+        (root/'container-state.txt').write_bytes(run(['docker','inspect','--format','{{json .State}} {{json .NetworkSettings.Ports}} {{json .HostConfig.PortBindings}}',name]).stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        # Disk exhaustion or a missing diagnostic must never skip teardown.
+        result['diagnostics_unavailable'] = True
     removed = run(['docker','rm','-f',name])
     result['local_container_removed'] = removed.returncode == 0
     result['local_network_removed'] = run(['docker','network','rm',network]).returncode == 0
-    if result['local_container_removed']:
-        (root/'client').unlink(missing_ok=True)
+    (root/'client').unlink(missing_ok=True)
     result['temporary_client_key_removed'] = not (root/'client').exists()
     result['passed'] = result['passed'] and result['local_container_removed'] and result['local_network_removed'] and result['temporary_client_key_removed']
     (root/'result.json').write_text(json.dumps(result,indent=2)+'\n')

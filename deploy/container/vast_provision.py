@@ -72,7 +72,6 @@ def sync_directory(path):
 
 def serve(receiver="vast_provision.py", *, nebius=False):
     require(receiver in ("vast_provision.py", "token_provision.py"))
-    require(not nebius or receiver == "vast_provision.py")
     require(os.geteuid() == 0)
     key = public_key(os.environ.get('M8S_PROVISION_SSH_KEY', ''))
     instance = os.environ.get('CONTAINER_ID', '')
