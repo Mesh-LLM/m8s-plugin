@@ -7,6 +7,7 @@ use m8s_bootstrap::{
 };
 use m8s_provider::vast::{
     provision::{ProvisionPacket, ProvisioningSession},
+    provision_protocol::{API_PORT, CONSOLE_PORT, CONTROL_BIND},
     readonly::{access::NodeAccess, launch::LaunchRequest, recovery::RecoveryIntent},
     watchdog::ArmedCleanup,
 };
@@ -386,10 +387,16 @@ fn run_with_client(
         if utc()? >= serving_at {
             return Err("prototype-create-unresolved-cleanup-retained");
         }
-        if let Ok(Some(access)) = cleanup.observe_owned() {
-            break access;
+        match cleanup.observe_owned() {
+            Ok(Some(access)) => break access,
+            Err(m8s_provider::Error::Invalid) => {
+                // No admissible access receipt. Drop requests independent cleanup
+                // and the unresolved reservation stays in the journal.
+                let _ = store.down();
+                return Err("prototype-access-refused-cleanup-retained");
+            }
+            _ => std::thread::sleep(Duration::from_secs(3)),
         }
-        std::thread::sleep(Duration::from_secs(3));
     };
     eprintln!("prototype stage: exact-instance-network-observed");
     // Once positively bound, every subsequent outcome passes through independent
@@ -568,7 +575,18 @@ async fn bootstrap(
         "node_id":node_key.public().fmt_short().to_string(), "instance_id":access.instance_id().get(),
         "owner_id":mesh_owner_id,"model":p.model.request_model(),"image":p.image
     })).map_err(|_| ERROR)?)?;
-    let config = serde_json::json!({"schema":"m8s.vast-node/v1","instance_id":access.instance_id().get(),"container_id":access.instance_id().to_string(),"image_sha256":digest,"owner_endpoint":hex::encode(owner.0),"owner_signing_key":hex::encode(signing_key),"mesh_owner_id":mesh_owner_id,"owner_address":"127.0.0.1:1","bind_address":"0.0.0.0:40100","trust":mesh_llm_identity::TrustStore::default(),"program":"/opt/mesh/mesh-llm","gguf":p.model.gguf(),"material_root":"/var/lib/m8s/material","model":p.model.label(),"heartbeat_ttl_seconds":30,"max_lifetime_seconds":1800,"port":9337,"console_port":3131});
+    let config = serde_json::json!({
+        "schema":"m8s.vast-node/v1",
+        "instance_id":access.instance_id().get(), "container_id":access.instance_id().to_string(),
+        "image_sha256":digest, "owner_endpoint":hex::encode(owner.0),
+        "owner_signing_key":hex::encode(signing_key),
+        "mesh_owner_id":mesh_owner_id, "trust":mesh_llm_identity::TrustStore::default(),
+        "owner_address":"127.0.0.1:1", "bind_address":CONTROL_BIND,
+        "program":"/opt/mesh/mesh-llm", "gguf":p.model.gguf(),
+        "material_root":"/var/lib/m8s/material", "model":p.model.label(),
+        "heartbeat_ttl_seconds":30, "max_lifetime_seconds":1800,
+        "port":API_PORT, "console_port":CONSOLE_PORT
+    });
     let packet = ProvisionPacket::new(
         &config,
         SecretValue::new(nonce.to_vec()),
