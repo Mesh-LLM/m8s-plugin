@@ -71,6 +71,34 @@ class StockTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             stock.host_key(client, self.plan, vm, smoke.LOGS)
 
+    def test_cuda_check_requires_restricted_context_before_delivery(self):
+        import sys
+        policy = Mock()
+        for count, init, retain, release, success in [
+                (1, 0, 0, 0, True), (0, 0, 0, 0, False), (2, 0, 0, 0, False),
+                (1, 100, 0, 0, False), (1, 0, 999, 0, False), (1, 0, 0, 1, False)]:
+            driver = Mock()
+            driver.cuInit.return_value = init
+            def enumerate_devices(ptr):
+                ptr._obj.value = count
+                return 0
+            driver.cuDeviceGetCount.side_effect = enumerate_devices
+            driver.cuDeviceGet.return_value = 0
+            driver.cuDevicePrimaryCtxRetain.return_value = retain
+            driver.cuDevicePrimaryCtxRelease_v2.return_value = release
+            policy.reset_mock()
+            with patch.object(sys, "argv", ["-", "restricted"]), patch.object(sys, "path", sys.path[:]), \
+                    patch.dict(sys.modules, vast_provision=policy), patch("ctypes.CDLL", return_value=driver), \
+                    patch("builtins.print"):
+                if success:
+                    exec(stock.CUDA_CHECK, {})
+                else:
+                    with self.assertRaises(SystemExit):
+                        exec(stock.CUDA_CHECK, {})
+            policy.restrict_worker.assert_called_once_with(status_probe=True)
+            self.assertEqual(driver.cuDevicePrimaryCtxRelease_v2.called,
+                             count == 1 and init == 0 and retain == 0)
+
     def test_cloud_contains_only_public_material(self):
         def generate(args, **kwargs):
             Path(args[-1] + ".pub").write_text(self.key)

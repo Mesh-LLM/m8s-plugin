@@ -35,7 +35,7 @@ No admission policy is silently disabled. Certified admission is tracked in
 The [Nebius qualification command](tools/nebius-smoke/README.md#stock-mesh-qualification)
 is an experimental operator path for one B300 or RTX PRO 6000. A [live token-only
 run](docs/NEBIUS_QUALIFICATION.md) verified inference and teardown. The
-hardened worker still needs separate acceptance.
+hardened worker joined the mesh but reported zero GPUs.
 
 ## Build and configuration
 

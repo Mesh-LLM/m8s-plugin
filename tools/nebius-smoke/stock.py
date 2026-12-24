@@ -20,6 +20,34 @@ FILE = MODEL + "/Qwen3.8-27B-UD-Q4_K_M.gguf"
 ALIAS = MODEL + ":UD-Q4_K_M"
 SERVED = "local-gguf/sha256-7756e8943d5ec98b1cd76895d33d20b8c8bf7609a71540fc9b6fa512bdedd0de"
 BLOB = "322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482"
+# Run in a separate process for each phase. Driver initialization before
+# Landlock must never mask an access failure after installing the policy.
+CUDA_CHECK = """import ctypes, sys
+phase = sys.argv[1]
+def check(stage, result):
+    if result:
+        print("M8S_CUDA_FAILED", phase, stage, int(result), flush=True)
+        raise SystemExit(1)
+if phase == "restricted":
+    sys.path.insert(0, '/usr/local/lib/m8s')
+    import vast_provision
+    vast_provision.restrict_worker(status_probe=True)
+try:
+    cuda = ctypes.CDLL("libcuda.so.1")
+except OSError:
+    check("library", -1)
+check("init", cuda.cuInit(0))
+count = ctypes.c_int()
+check("enumerate", cuda.cuDeviceGetCount(ctypes.byref(count)))
+check("single_device", count.value != 1)
+device = ctypes.c_int()
+check("device", cuda.cuDeviceGet(ctypes.byref(device), 0))
+context = ctypes.c_void_p()
+check("context", cuda.cuDevicePrimaryCtxRetain(ctypes.byref(context), device))
+check("release", cuda.cuDevicePrimaryCtxRelease_v2(device))
+print("M8S_CUDA_OK", phase, flush=True)
+"""
+
 # Stock 0.80 resolves HF-backed files to a runtime name. Bind that name to
 # the actual model bytes and the exact worker before making the owner POST.
 PROBE = """import hashlib, json, os, time, urllib.request
@@ -250,12 +278,14 @@ done
 # Verify kernel and container support as the unprivileged worker before
 # publishing a pin that allows the owner to send an invitation. The actual
 # receiver installs the same restrictions in its own process before use.
-docker exec -i --user 65532:65532 m8s /usr/bin/python3 -I - <<'POLICY'
-import sys
-sys.path.insert(0, '/usr/local/lib/m8s')
-import vast_provision
-vast_provision.restrict_worker(status_probe=True)
+for phase in baseline restricted; do
+  timeout 30 docker exec -i --user 65532:65532 m8s /usr/bin/env -i \\
+    PATH=/usr/local/nvidia/bin:/usr/bin:/bin HOME=/var/lib/m8s TMPDIR=/var/lib/m8s \\
+    LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/nvidia/lib \\
+    /usr/bin/python3 -I - "$phase" <<'POLICY' >/dev/ttyS0
+{CUDA_CHECK}
 POLICY
+done
 echo "M8S_STOCK {owner} $vm {image} $host" >/dev/ttyS0
 # Require substantial GPU residency by a process in this exact container.
 while docker inspect -f '{{{{.State.Running}}}}' m8s | grep -qx true; do

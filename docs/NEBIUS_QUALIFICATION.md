@@ -1,6 +1,8 @@
 # Nebius token-only qualification, 2026-12-24
 
-One live UK South 2 RTX PRO 6000 run completed through the plugin operator.
+The [hardened worker retest](#hardened-worker-retest) failed GPU
+qualification despite a successful diagnostic response. The following
+earlier UK South 2 RTX PRO 6000 run completed through the plugin operator.
 The owner verified inference and removal. The worker used in that run
 predates the isolation changes on canonical main at `d5ada16`. Release
 acceptance remains open.
@@ -46,13 +48,13 @@ Times span plan creation to confirmed absence, including setup and removal.
 | US Central 1 RTX 3 | 654 | 1.25 | Completion received, identity rejected |
 | UK South 2 RTX | 580 | 1.25 | Verified token-only inference and teardown |
 
-The final deletion completed at 16:01:27 UTC. A separate authenticated scan
+The fifth deletion completed at 16:01:27 UTC. A separate authenticated scan
 at 16:01:46 UTC found zero instances, disks and IP allocations in each of
 the three projects. All five provisioning private keys were absent. The
 rebuilt plugin read the retained receipts and returned `inference_verified`
 and `provider_confirmed_removed` with `ready` and `certificate_verified` false.
 
-The full $10 authorization remains reserved. Settled charges were unavailable.
+The first five reservations total $10. Settled charges were unavailable.
 Using the [compute and storage rates](https://docs.nebius.com/compute/resources/pricing)
 and [network rates](https://nebius.com/prices), the proxy from successful
 CREATE completion to DELETE submission totals 1,019 RTX seconds at $1.80/hour.
@@ -61,17 +63,47 @@ Charging every second of all five windows, even the failed B300 at $9.50/hour,
 plus one second per attempt for rounding gives about $1.89. Both estimates
 exclude taxes and are subject to provider billing.
 
+## Hardened worker retest
+
+Canonical main `e580c90` pins the certified Vast image. That image cannot
+serve the Nebius token protocol. Instead, the additional UK South 2 run
+used the local CUDA 13 worker with the hardened supervisor layer. The three
+installed supervisor scripts matched the merged checkout byte for byte.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Hardened Linux amd64 config | `02ef414f0b33285d1a8f8da560bacd83a3663de89c1637bd82b4e80a7560a829` |
+| Exported worker archive | `2ddb636205c2768159914b06deae2915c31aa841a334b19301f90a52c625e8cb` |
+
+The native VM passed the unprivileged Landlock probe before the invitation
+was delivered. The worker joined the selected mesh, downloaded Qwen and
+reported serving one model. The owner discovered the pinned alias on its
+only peer. A separate diagnostic request returned the expected five-byte
+answer. The owner observed zero GPUs and zero VRAM on the peer. No
+container GPU residency proof arrived. The plugin correctly kept
+`inference_verified` false. The cause of the missing GPU remains unknown.
+
+The operator requested removal rather than waiting out the deadline.
+Provider deletion completed at 17:50:36 UTC. The reaper tracked one VM,
+one managed disk and two IP allocations. A fresh scan at 17:50:53 UTC
+confirmed zero instances, disks and allocations across all three projects.
+All six per-attempt private provisioning keys were absent.
+
+The additional $1.25 reservation brought cumulative reservations to $11.25.
+The CREATE-completion to DELETE-submission interval was 485 seconds.
+Including disk costs gives about $0.24 for this attempt, or $0.32 counting
+the full 634-second window plus one rounding second. Cumulative estimates
+are $0.76 and $2.21 respectively. Actual settled charges remain unknown.
+
 ## Remaining gates
 
-- Rebuild from the [isolated context](../tools/nebius-smoke/README.md#stock-mesh-qualification)
-  and run on native Linux amd64 with Landlock ABI 4 or later. The merged
-  supervisor layer built locally. The translated amd64 environment refused
-  the Landlock syscall, and the SSH fixture failed its stopped-state check.
-  The guest now tests isolation before announcing the worker pin.
-- Repeat the live flow with that exact hardened image under new authorization.
-  The original setup passed isolated refusal, cancellation and deadline tests.
-  Those results do not cover the new policy.
-- This path runs one canary and tears down immediately. It does not support
-  long-lived interactive bookings or certified admission. The experimental
-  native agent still needs independently scoped IAM issuance and revocation.
-  The stock path retains cloud authority on the owner throughout.
+The next guest startup checks CUDA initialization, single-device enumeration
+and primary context creation in separate processes before and after applying
+the worker policy. This change has synthetic coverage only. Run it under
+fresh authorization to isolate the failure, then require the complete
+GPU and model proof on the hardened image. Keep isolation enforced.
+
+The workflow performs one canary and tears down immediately. Interactive
+bookings and certified admission remain open. The experimental native agent
+still needs independently scoped IAM issuance and revocation. The stock
+path retains cloud authority on the owner throughout.

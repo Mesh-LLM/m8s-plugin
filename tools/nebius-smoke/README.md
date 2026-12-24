@@ -178,7 +178,12 @@ requires all three inventories empty. Retire the disposable owner mesh
 after use. Deleting a local token file does not revoke an invite.
 
 Use a native Linux amd64 host with Landlock ABI 4 or later. Before publishing
-the SSH pin, the guest exercises the worker policy under UID and GID 65532.
+the SSH pin, the guest checks CUDA under UID and GID 65532 in two separate
+processes, first without and then with the worker policy. Both must initialize
+the driver, find exactly one device and acquire and release a primary context.
+Check the exact VM serial stream for `M8S_CUDA_OK` or `M8S_CUDA_FAILED`,
+the phase, the failed stage and its numeric result. A missing library uses
+-1. A wrong device count uses 1. Driver calls use their CUDA return codes.
 The supervisor applies it again to the actual worker. Unsupported kernels
 or container profiles fail closed. Run the isolated refusal, cancellation
 and deadline checks against the exact image intended for launch.
