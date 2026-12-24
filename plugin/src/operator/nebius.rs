@@ -130,6 +130,22 @@ pub(super) async fn execute(c: &Config, request: Request) -> Result<Value> {
             if !stop.try_exists()? {
                 write_new(&stop, &json!({"requested":true}))?;
             }
+            if directory.join("launch-intent.json").try_exists()?
+                && !directory.join("cleanup-evidence.json").try_exists()?
+            {
+                let record = read(&intent)?;
+                let _recovery = std::process::Command::new(&c.cli)
+                    .args(["prototype", "nebius", "recover", "--directory"])
+                    .arg(directory)
+                    .arg("--control-directory")
+                    .arg(&c.root)
+                    .arg("--operator-quote")
+                    .arg(text(&record, "quote_id")?)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+            }
             json!({"removal_requested":true,"removed":false})
         }
         _ => {
@@ -224,6 +240,11 @@ pub(super) async fn execute(c: &Config, request: Request) -> Result<Value> {
                         format!("--budget-micro-usd={budget}"),
                         format!("--additional-micro-usd={}", reserve - hourly / 2),
                     ]);
+                    let log = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(c.root.join("operator.log"))?;
                     write_new(
                         &intent,
                         &json!({"quote_id":quote_id,"target_node":target["node_id"],"target_mesh":target["mesh_id"],"created_at":now()}),
@@ -233,7 +254,7 @@ pub(super) async fn execute(c: &Config, request: Request) -> Result<Value> {
                         .args(command)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
-                        .stderr(Stdio::null())
+                        .stderr(log)
                         .spawn()?;
                     json!({"accepted":true,"ready":false})
                 }
@@ -298,8 +319,12 @@ mod tests {
 test "$1" = prototype && test "$2" = nebius || exit 1
 if test "$3" = preflight; then
 echo '{"authenticated":true,"gpu_quota_available":true,"inventory_counts":{"instances":0,"disks":0,"allocations":0}}'
+elif test "$3" = recover; then
+test "$4" = --directory && test "$6" = --control-directory && test "$8" = --operator-quote || exit 1
+printf '%s' "$9" > "$7/recovered"
 else
 test "$3" = mesh || exit 1
+echo "synthetic preflight refusal" >&2
 fi
 "#).unwrap();
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
@@ -332,6 +357,32 @@ fi
         .await
         .unwrap();
         server.join().unwrap();
+        let log = root.join("operator.log");
+        assert_eq!(
+            fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for _ in 0..100 {
+            if fs::read_to_string(&log)
+                .unwrap()
+                .contains("synthetic preflight refusal")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("synthetic preflight refusal")
+        );
+        assert!(
+            !execute_config(&c, Request::Status {})
+                .await
+                .unwrap()
+                .to_string()
+                .contains("synthetic preflight refusal")
+        );
         assert!(
             execute_config(
                 &c,
@@ -345,6 +396,19 @@ fi
         execute_config(&c, Request::Remove {}).await.unwrap();
         assert!(root.join("down-requested").exists());
         fs::create_dir(&attempt).unwrap();
+        write_new(
+            &attempt.join("launch-intent.json"),
+            &json!({"owner":"owner"}),
+        )
+        .unwrap();
+        execute_config(&c, Request::Remove {}).await.unwrap();
+        for _ in 0..100 {
+            if fs::read_to_string(root.join("recovered")).is_ok_and(|v| v == id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(fs::read_to_string(root.join("recovered")).unwrap(), id);
         write_new(&attempt.join("plan.json"),&json!({"schema":"m8s.nebius-stock-plan/v0","operator_quote":id,"target_node":"node","target_mesh":"mesh","owner":"owner","project":"project","worker_image":"worker","profile":"rtx6000"})).unwrap();
         write_new(
             &attempt.join("instance.json"),

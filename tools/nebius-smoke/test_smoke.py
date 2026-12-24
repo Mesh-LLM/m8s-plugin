@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import hashlib
+from unittest.mock import Mock, patch
 from pathlib import Path
 import tempfile
 import unittest
@@ -44,6 +46,85 @@ class SafetyTests(unittest.TestCase):
     def row(self, ident, owner=None):
         return {"metadata": {"id": ident, "parentId": "project-fixture",
                              "labels": {"m8s-owner": owner or self.plan["owner"]}}}
+
+    def test_failed_journal_sync_keeps_previous_state_and_can_retry(self):
+        path = self.directory / "cleanup-journal.json"
+        smoke.write(path, {"previous": True})
+        stale = path.with_suffix(".new")
+        stale.write_text("left by older reaper")
+        with patch.object(smoke.os, "fsync", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                smoke.write(path, {"previous": False})
+        self.assertEqual(json.loads(path.read_text()), {"previous": True})
+        self.assertEqual(set(self.directory.iterdir()), {path, stale})
+        smoke.write(path, {"retried": True})
+        self.assertEqual(json.loads(path.read_text()), {"retried": True})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_new_unlabelled_ip_blocks_historical_cleanup_but_baseline_can_remain(self):
+        smoke.write(self.directory / "baseline.json", {"allocations": ["old"]})
+        f = Fake()
+        f.rows["allocations"] = [self.row("old", "other"), self.row("new", "other")]
+        self.assertFalse(smoke.cleanup(f, self.plan, self.directory))
+        self.assertEqual(f.calls, [])
+        f.rows["allocations"].pop()
+        self.assertTrue(smoke.cleanup(f, self.plan, self.directory))
+
+    def test_cross_region_inventory_includes_later_pages(self):
+        for kind in ("instances", "disks", "allocations"):
+            client = smoke.Client(self.plan)
+            row = self.row("owned")
+            row["metadata"]["region"] = "non-default"
+            client.call = Mock(side_effect=[{"nextPageToken": "next&x"}, {"items": [row]}])
+            self.assertEqual(client.inventory(kind), [row])
+            for call in client.call.call_args_list:
+                self.assertIn("/" + kind + "/list-aggregated?", call.args[0])
+            self.assertIn("pageToken=next%26x", client.call.call_args.args[0])
+
+    def retained_attempt(self):
+        d = self.directory.resolve()
+        plan = dict(self.plan, deadline=1)
+        smoke.write(d / "plan.json", plan)
+        smoke.write(d / "launch-intent.json", {"owner": plan["owner"]})
+        smoke.write(d / "operation.json", {"id": "operation-fixture", "resourceId": "vm"})
+        smoke.write(d / "reaper-ready.json", dict(owner=plan["owner"], deadline=1,
+                    plan_sha256=hashlib.sha256((d / "plan.json").read_bytes()).hexdigest()))
+        return d
+
+    def test_restart_uses_acknowledged_attempt_even_with_live_assets(self):
+        d = self.retained_attempt()
+        f = Fake(op={"id": "operation-fixture", "resourceId": "vm", "status": {}})
+        f.rows["instances"] = [self.row("vm")]
+        f.rows["disks"] = [self.row("boot")]
+        with patch.object(smoke, "Client", return_value=f):
+            smoke.reaper(d, recover=True)
+            smoke.reaper(d, recover=True)
+        self.assertEqual([path for method, path in f.calls if method == "DELETE"],
+                         ["/compute/v1/instances/vm", "/compute/v1/disks/boot"])
+        self.assertTrue(json.loads((d / "cleanup-evidence.json").read_text())["provider_confirmed_absent"])
+
+    def test_recovery_rejects_concurrent_writer_and_changed_plan(self):
+        d = self.retained_attempt()
+        with patch.object(smoke, "Client") as client:
+            with (d / ".reaper.lock").open("w") as lock:
+                smoke.fcntl.flock(lock, smoke.fcntl.LOCK_EX)
+                smoke.reaper(d, recover=True)
+            smoke.write(d / "plan.json", dict(self.plan, deadline=2))
+            with self.assertRaises(smoke.Refused):
+                smoke.reaper(d, recover=True)
+            client.assert_not_called()
+
+    def test_new_reaper_cannot_arm_with_existing_vm(self):
+        d = self.directory.resolve()
+        smoke.write(d / "plan.json", dict(self.plan, deadline=1))
+        f = Fake()
+        f.authenticate = Mock()
+        f.rows["instances"] = [self.row("vm")]
+        with patch.object(smoke, "Client", return_value=f):
+            with self.assertRaises(smoke.Refused):
+                smoke.reaper(d)
+        self.assertFalse((d / "reaper-ready.json").exists())
+        self.assertEqual(f.calls, [])
 
     def test_cleanup_only_deletes_exact_owner_and_verifies_absence(self):
         foreign = self.row("instance-foreign", "m8s-smoke-fixture-other")

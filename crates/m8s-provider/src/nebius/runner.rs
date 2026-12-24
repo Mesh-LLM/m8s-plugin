@@ -22,7 +22,7 @@ exec(compile(EMBEDDED_SOURCE, "nebius-runner", "exec"))
 pub fn run(args: &[String]) -> Result<()> {
     if !matches!(
         args.first().map(String::as_str),
-        Some("preflight" | "launch" | "mesh" | "--help")
+        Some("preflight" | "launch" | "mesh" | "recover" | "--help")
     ) {
         return Err(Error::Invalid);
     }
@@ -60,6 +60,7 @@ mod tests {
     fn embedded_cli_loads_without_credentials() {
         run(&["preflight".into(), "--help".into()]).unwrap();
         run(&["mesh".into(), "--help".into()]).unwrap();
+        run(&["recover".into(), "--help".into()]).unwrap();
         run(&["launch".into(), "--help".into()]).unwrap();
     }
 }

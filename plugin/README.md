@@ -97,4 +97,8 @@ creation. These handles never represent Nebius resource IDs. A preflight
 does not reserve hardware. `launch` acknowledges controller dispatch only.
 `remove` writes a cancellation request. If creation is still uncertain the
 independent reaper retains responsibility until it can establish absence.
-Keep the private operation files for recovery even on failure.
+Once launch intent exists, repeating `remove` can restart a lost reaper.
+Only the process holding the attempt lock can reconcile the retained journal.
+The controller writes diagnostics to the private 0600 `operator.log` in the
+control directory. Status never returns its contents. Keep the private
+operation files for recovery even on failure.

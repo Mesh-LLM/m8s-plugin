@@ -12,6 +12,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -41,13 +42,17 @@ def component(value):
 
 
 def write(path, value):
-    # Each file has one writer: launcher, or independently surviving reaper.
-    tmp = path.with_suffix(".new")
-    with os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
-        json.dump(value, f, sort_keys=True)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    # A crashed writer must not reserve the next retry's temporary name.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + ".")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(value, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
     fd = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -120,13 +125,18 @@ class Client:
 
     def inventory(self, kind, *, catalog_parent=None):
         prefix = "/vpc/v1/" if kind == "allocations" else "/compute/v1/"
+        # Regional List defaults to a single region. An absence decision
+        # needs every region even if a particular preset has only one.
+        route = prefix + kind
+        if kind in ("instances", "disks", "allocations"):
+            route += "/list-aggregated"
         page = ""
         seen, ids, rows = set(), set(), []
         for _ in range(100):
             query = {"parentId": self.plan["project"], "pageSize": 100}
             if page:
                 query["pageToken"] = page
-            value = self.call(prefix + kind + "?" + urllib.parse.urlencode(query))
+            value = self.call(route + "?" + urllib.parse.urlencode(query))
             if set(value) - {"items", "nextPageToken"}:
                 raise Refused("ambiguous inventory envelope")
             if not isinstance(value.get("items", []), list) or not isinstance(value.get("nextPageToken", ""), str):
@@ -173,7 +183,14 @@ def cleanup(client, plan, directory):
     if journal.exists():
         previous = json.loads(journal.read_text())
         known = {k: set(previous[k]) for k in known}
-    settled = not (directory / "launch-intent.json").exists()
+    intent = directory / "launch-intent.json"
+    settled = not intent.exists()
+    if not settled:
+        record = json.loads(intent.read_text())
+        if record.get("not_submitted") is True:
+            if record.get("owner") != plan["owner"] or (directory / "operation.json").exists():
+                raise Refused("contradictory non-submission record")
+            settled = True
     operation_file = directory / "operation.json"
     if operation_file.exists():
         operation = json.loads(operation_file.read_text())
@@ -247,6 +264,10 @@ def cleanup(client, plan, directory):
         # even if the VM disappeared before its attachments became observable.
         if plan.get("worker_image") and rows:
             return False
+        if kind == "allocations" and ids - baseline_allocations(directory):
+            # Never delete by set difference. Retain liability until any
+            # unlabelled allocation missing from the initial snapshot clears.
+            return False
         if any(owned(plan, row) for row in rows) or ids & known[kind]:
             return False
     write(directory / "cleanup-evidence.json", {
@@ -261,16 +282,63 @@ def cancelled(plan):
     return "control_directory" in plan and (Path(plan["control_directory"]) / "down-requested").exists()
 
 
-def reaper(directory):
-    plan = json.loads((directory / "plan.json").read_text())
-    client = Client(plan)
-    # Authenticate and read a complete inventory before promising cleanup custody.
-    client.authenticate()
-    for kind in ("instances", "disks", "allocations"):
-        if client.inventory(kind) and (kind != "allocations" or plan.get("worker_image")):
-            raise Refused("inventory changed while arming cleanup")
-    write(directory / "reaper-ready.json", {"owner": plan["owner"], "deadline": plan["deadline"],
-          "pid": os.getpid(), "plan_sha256": hashlib.sha256((directory / "plan.json").read_bytes()).hexdigest()})
+def baseline_allocations(directory):
+    path = directory / "baseline.json"
+    if not path.exists():
+        return set()
+    ids = json.loads(path.read_text())["allocations"]
+    if not isinstance(ids, list):
+        raise Refused("invalid allocation baseline")
+    return {component(ident) for ident in ids}
+
+
+def reaper(directory, *, recover=False, control=None, quote_id=None):
+    if (not directory.is_absolute() or directory.resolve() != directory or
+            directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077):
+        raise Refused("private canonical attempt directory required")
+    # A second Remove or a restart racing a healthy worker must not create
+    # two writers of the journal, or two independent deletion loops.
+    with os.fdopen(os.open(directory / ".reaper.lock",
+                           os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if recover:
+                return
+            raise Refused("cleanup worker already active")
+        if (directory / "cleanup-evidence.json").exists():
+            return
+        raw = (directory / "plan.json").read_bytes()
+        plan = json.loads(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        ready = directory / "reaper-ready.json"
+        intent = directory / "launch-intent.json"
+        if recover or ready.exists() or intent.exists():
+            # Only a plan acknowledged before CREATE can be resumed. The
+            # original receipt remains immutable, including the deadline.
+            armed = json.loads(ready.read_text())
+            if (armed.get("plan_sha256") != digest or armed.get("owner") != plan["owner"]
+                    or armed.get("deadline") != plan["deadline"]
+                    or json.loads(intent.read_text()).get("owner") != plan["owner"]):
+                raise Refused("cleanup recovery identity mismatch")
+            if control is not None and (plan.get("control_directory") != control or
+                    plan.get("operator_quote") != quote_id or not cancelled(plan)):
+                raise Refused("cleanup recovery control mismatch")
+        else:
+            client = Client(plan)
+            client.authenticate()
+            for kind in ("instances", "disks", "allocations"):
+                rows = client.inventory(kind)
+                expected = (baseline_allocations(directory)
+                            if kind == "allocations" and not plan.get("worker_image") else set())
+                if {row["metadata"]["id"] for row in rows} != expected:
+                    raise Refused("inventory changed while arming cleanup")
+            write(ready, {"owner": plan["owner"], "deadline": plan["deadline"],
+                          "pid": os.getpid(), "plan_sha256": digest})
+        reap_until_absent(Client(plan), plan, directory)
+
+
+def reap_until_absent(client, plan, directory):
     while not (directory / "cleanup-requested.json").exists() and time.time() < plan["deadline"]:
         # No independent early exit before intent. A cancellation racing
         # CREATE must never make the reaper certify pre-CREATE emptiness.
@@ -543,10 +611,14 @@ def attempt(args, directory, plan, client, baseline, reserve):
         if mesh:
             stock.check(target)
         # Durable intent before the only create submission. No retry, including HTTP errors.
-        write(directory / "launch-intent.json", {"owner": plan["owner"], "submitted_at": int(time.time()),
-              "request_sha256": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()})
-        if (child.poll() is not None or time.time() + 300 >= plan["deadline"]
+        intent = {"owner": plan["owner"], "submitted_at": int(time.time()),
+                  "request_sha256": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()}
+        write(directory / "launch-intent.json", intent)
+        if (cancelled(plan) or child.poll() is not None or time.time() + 300 >= plan["deadline"]
                 or (directory / "cleanup-evidence.json").exists()):
+            # The durable negative is only written on a path from which
+            # POST is unreachable. A lost response must stay uncertain.
+            write(directory / "launch-intent.json", dict(intent, not_submitted=True))
             raise Refused("lost cleanup custody before submission")
         op = client.call("/compute/v1/instances", "POST", body)
         write(directory / "operation.json", {k: op[k] for k in ["id", "resourceId", "status"] if k in op})
@@ -556,6 +628,8 @@ def attempt(args, directory, plan, client, baseline, reserve):
         upload_pending = "archive_sha256" in plan
         print("Create submitted; independent cleanup armed", flush=True)
         while time.time() < plan["deadline"] - 150:
+            if child.poll() is not None:
+                raise Refused("lost cleanup custody")
             if cancelled(plan):
                 raise Refused("operator requested removal")
             current = client.call("/compute/v1/instances/operations/" + component(op["id"]))
@@ -631,7 +705,19 @@ def attempt(args, directory, plan, client, baseline, reserve):
     finally:
         write(directory / "cleanup-requested.json", {"requested_at": int(time.time())})
         wait = time.monotonic() + 300
+        restarted = False
         while not (directory / "cleanup-evidence.json").exists() and time.monotonic() < wait:
+            if not restarted and child.poll() is not None and (directory / "launch-intent.json").exists():
+                # One replacement if custody was lost after arming. Never
+                # replay CREATE. The recovery process verifies the plan and
+                # competes for the same lock as operator-triggered recovery.
+                restarted = True
+                with (directory / "recovery.log").open("xb") as log:
+                    child = subprocess.Popen(
+                        [sys.executable, "-I", "-B", "-", "recover", "--directory", str(directory)],
+                        stdin=subprocess.PIPE, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+                    with child.stdin:
+                        child.stdin.write(source.encode())
             time.sleep(2)
     if not (directory / "cleanup-evidence.json").exists():
         raise Refused("cleanup unconfirmed; reaper remains responsible, retain liability")
@@ -667,6 +753,10 @@ def main():
             p.add_argument("--authorization", required=True)
             p.add_argument("--budget-micro-usd", type=int, required=True)
             p.add_argument("--additional-micro-usd", type=int, required=True)
+    p = sub.add_parser("recover", allow_abbrev=False)
+    p.add_argument("--directory", required=True)
+    p.add_argument("--control-directory")
+    p.add_argument("--operator-quote")
     if not embedded:
         p = sub.add_parser("reaper")
         p.add_argument("--directory", required=True)
@@ -676,6 +766,11 @@ def main():
         if args.command == "mesh" and not embedded:
             import stock
         launch(args)
+    elif args.command == "recover":
+        if embedded:
+            os.setsid()
+        reaper(Path(args.directory), recover=True, control=args.control_directory,
+               quote_id=args.operator_quote)
     else:
         reaper(Path(args.directory))
 

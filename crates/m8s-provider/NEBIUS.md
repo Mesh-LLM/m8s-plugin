@@ -67,7 +67,9 @@ and durable launch record before using `Packet::send`.
 
 The config uses `m8s.nebius-node/v1` and the full string VM ID for both
 `instance_id` and `container_id`. The target carries `instance_id`, `project`,
-`owner`, `node_uid` and `tier`. The forced SSH command consumes the public
+`owner`, `node_uid` and `tier`. The privileged broker stops its own SSH listener and removes the keys
+before acknowledging a native claim. The stock token worker keeps SSH for
+status polling. The forced native SSH command consumes the public
 configuration, nonce, node key and target once. The bearer is the final field,
 terminated by EOF and read directly by the agent. It must never be put in
 cloud-init, files, environment variables, arguments, or logs.
@@ -101,7 +103,7 @@ owner-routed completion and final inventory all need live qualification.
   discover credentials, invoke the CLI or refresh tokens itself.
 - [OpenAPI](https://api.nebius.cloud/openapi.json), SHA-256 at inspection:
   `1b497bcb799fb4a9940adca1ef2cd7e1b8cd4452776aca854db85cc1316c8e50`.
-  Fixed origin `https://api.nebius.cloud`, GET routes `/compute/v1/instances`,
+  Fixed origin `https://api.nebius.cloud`, GET routes `/compute/v1/instances/list-aggregated`,
   `/compute/v1/platforms`, `/quotas/v1/quota-allowances`. Query fields are camelCase
   `parentId`, `pageSize`, `pageToken`; replies use `items`, `nextPageToken`.
   All pages are consumed to a terminal token. Repeating tokens, failed pages,

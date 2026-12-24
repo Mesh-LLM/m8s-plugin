@@ -218,6 +218,51 @@ class Lifecycle(unittest.TestCase):
             self.execute()
         self.assertFalse(self.submit)
 
+    def test_final_guard_records_definite_non_submission(self):
+        original = smoke.write
+        def cancel_after_intent(path, value):
+            original(path, value)
+            if path.name == "launch-intent.json":
+                self.plan["deadline"] = 0
+        with patch.object(smoke, "write", cancel_after_intent):
+            with self.assertRaisesRegex(smoke.Refused, "lost cleanup custody"):
+                self.execute()
+        self.assertFalse(self.submit)
+        self.assertTrue(json.loads((self.run / "launch-intent.json").read_text())["not_submitted"])
+        self.assertTrue((self.run / "cleanup-evidence.json").exists())
+
+    def test_lost_response_is_never_recorded_as_not_submitted(self):
+        old = self.call
+        def lose_response(path, method="GET", *args, **kwargs):
+            if method == "POST":
+                raise smoke.Refused("uncertain")
+            return old(path, method, *args, **kwargs)
+        with patch.object(self, "call", lose_response), patch.object(self, "tick", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                self.execute()
+        intent = json.loads((self.run / "launch-intent.json").read_text())
+        self.assertNotIn("not_submitted", intent)
+        self.assertFalse(smoke.cleanup(self.api, self.plan, self.run))
+
+    def test_dead_after_post_starts_one_cleanup_only_replacement(self):
+        arm = self.arm
+        calls = []
+        def spawn(argv, **kwargs):
+            calls.append(argv)
+            if len(calls) == 1:
+                child = arm(argv, **kwargs)
+                child.poll = lambda: 1 if self.submit else None
+                return child
+            self.assertEqual(argv[4], "recover")
+            self.assertTrue(kwargs["start_new_session"])
+            return SimpleNamespace(stdin=io.BytesIO())
+        with patch.object(self, "arm", spawn):
+            with self.assertRaisesRegex(smoke.Refused, "lost cleanup custody"):
+                self.execute()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(self.submit), 1)
+        self.assertTrue((self.run / "cleanup-evidence.json").exists())
+
     def test_dead_reaper(self):
         self.dead = True
         with self.assertRaises(smoke.Refused):

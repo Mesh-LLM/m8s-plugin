@@ -65,9 +65,15 @@ the original 20-minute deadline. The guest also schedules power-off at 18 minute
 stopped is not deleted, so that timer does not replace owner cleanup. Managed disks
 and dynamic IPs follow VM deletion and are independently checked afterward.
 Cleanup scans only exact owner labels, retains known resource identities, and
-requires a terminal create operation plus complete instance/disk/IP inventories
-before writing `cleanup-evidence.json`. An invisible uncertain create remains
-unresolved; never replace/retry it based on empty inventory alone.
+reads every page of the project-wide `list-aggregated` routes for VMs, disks
+and IP allocations. A new allocation absent from `baseline.json` blocks
+confirmation even without a matching label. Only the provider can establish
+its absence. The reaper never deletes an IP based on that difference alone.
+
+A submitted CREATE needs a terminal operation and confirmed absence before
+the reaper writes `cleanup-evidence.json`. If the last local guard refuses
+before the POST, the launcher records `not_submitted` in the intent. A lost
+response stays uncertain even when inventory is empty. Never resubmit it.
 
 The run uses PyTorch 2.9.0 CUDA 13 wheels and Transformers 4.57.1, with binary-only
 installation (no compilation on the rental). Model:
@@ -83,6 +89,23 @@ absence from HTTP errors, delete acknowledgements, guest shutdown, or local exit
 The detached process continues retrying cleanup rather than silently releasing
 responsibility. Credentials remain at the explicitly selected original path for
 token renewal; do not remove that key until cleanup is confirmed.
+
+### Resume cleanup
+
+If the detached reaper exits after launch, the launcher tries one replacement
+while waiting for cleanup. Plugin `remove` can also restart cleanup after the
+launcher has exited. For a retained attempt with an acknowledged plan and
+launch intent, run the current controller with its original private directory.
+
+```sh
+target/debug/m8s prototype nebius recover --directory /absolute/private/attempt
+```
+
+Recovery takes the same exclusive lock, verifies the original plan digest,
+owner and deadline, and resumes the journal without submitting CREATE.
+It honors the original deadline unless cleanup has already been requested.
+A healthy worker retains custody. Always check the owner-matched receipt
+and fresh inventories before treating the resources as gone.
 
 Synthetic checks (no credentials/provider calls):
 

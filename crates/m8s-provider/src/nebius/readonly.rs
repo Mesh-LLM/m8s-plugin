@@ -64,7 +64,7 @@ fn read_url(resource: Resource, project: &str, token: &str) -> Result<reqwest::U
         return Err(Error::Invalid);
     }
     let path = match resource {
-        Resource::Instances => "/compute/v1/instances",
+        Resource::Instances => "/compute/v1/instances/list-aggregated",
         Resource::Platforms => "/compute/v1/platforms",
         Resource::Quotas => "/quotas/v1/quota-allowances",
     };
@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn fixed_routes_and_escaped_pagination() {
         for (resource, path) in [
-            (Resource::Instances, "/compute/v1/instances"),
+            (Resource::Instances, "/compute/v1/instances/list-aggregated"),
             (Resource::Platforms, "/compute/v1/platforms"),
             (Resource::Quotas, "/quotas/v1/quota-allowances"),
         ] {
