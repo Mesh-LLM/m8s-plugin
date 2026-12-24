@@ -4,7 +4,7 @@ use super::*;
 use crate::budget::{AdminBudget, BudgetRequest, CalendarPeriod};
 use m8s_provider::vast::{
     readonly::{
-        access::NodeAccess,
+        access::OwnedNode,
         launch::{CreatedCandidate, LaunchRequest},
         recovery::RecoveryIntent,
     },
@@ -369,12 +369,12 @@ impl VastExecutor {
         &self,
         store: &Store,
         intent: &CreateIntent,
-        access: &NodeAccess,
+        owned: &OwnedNode,
     ) -> Result<CreateOperation> {
         let now = wall_utc()?;
         if store.owner != self.owner
             || self.fingerprint(intent)? != intent.launch_fingerprint
-            || !access.matches(&self.identity)
+            || !owned.matches(&self.identity)
         {
             return Err(Error::Invalid);
         }
@@ -383,7 +383,7 @@ impl VastExecutor {
         if operation.intent != *intent
             || operation
                 .invocation_started_at
-                .is_none_or(|at| access.observed_at() < at)
+                .is_none_or(|at| owned.observed_at() < at)
         {
             return Err(Error::Invalid);
         }
@@ -391,12 +391,11 @@ impl VastExecutor {
             owner: self.owner.clone(),
             run_id: intent.run_id.clone(),
             node_uid: self.node_uid.clone(),
-            instance_id: access.instance_id().to_string(),
+            instance_id: owned.instance_id().to_string(),
             volumes: VolumeBinding::NoneAllocated,
-            provenance:
-                "Vast exact GET: owner label, immutable image and public ports; no volume requested"
-                    .into(),
-            observed_at: access.observed_at(),
+            provenance: "Vast exact GET: owner label and immutable image; no volume requested"
+                .into(),
+            observed_at: owned.observed_at(),
             status: EvidenceStatus::Complete,
         };
         // Persist even if cancellation raced: it is still an owned cleanup debt.
@@ -410,12 +409,12 @@ impl VastExecutor {
         let current = get(&tx, &store.owner, &intent.operation_id)?.ok_or(Error::Invalid)?;
         if current.state != CreateState::DispatchConsumed
             || current.invocation_started_at.is_none()
-            || now < access.observed_at()
-            || now - access.observed_at() > EVIDENCE_MAX_AGE_SECONDS
+            || now < owned.observed_at()
+            || now - owned.observed_at() > EVIDENCE_MAX_AGE_SECONDS
         {
             return Err(Error::Invalid);
         }
-        let changed=tx.execute("UPDATE gpu_node SET instance_id=?1,phase='\"Booting\"' WHERE uid=?2 AND tier=?3 AND deleting=0 AND (instance_id IS NULL OR instance_id=?1) AND phase IN ('\"Launching\"','\"Booting\"') AND EXISTS(SELECT 1 FROM tier WHERE name=?3 AND desired=1)",params![access.instance_id().to_string(),self.node_uid,self.tier])?;
+        let changed=tx.execute("UPDATE gpu_node SET instance_id=?1,phase='\"Booting\"' WHERE uid=?2 AND tier=?3 AND deleting=0 AND (instance_id IS NULL OR instance_id=?1) AND phase IN ('\"Launching\"','\"Booting\"') AND EXISTS(SELECT 1 FROM tier WHERE name=?3 AND desired=1)",params![owned.instance_id().to_string(),self.node_uid,self.tier])?;
         if changed != 1 {
             return Err(Error::Invalid);
         }

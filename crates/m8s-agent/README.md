@@ -457,9 +457,15 @@ m8s-agent --vast-node CONFIG NONCE_FILE NODE_KEY_FILE
 
 This is a node-side entrypoint, not an owner-side LAUNCH command or Ready claim.
 The launching owner must first journal the resource, reserve the full cost
-liability and arm independently surviving cleanup. The node reads only Vast's
-`CONTAINER_ID` and per-instance `CONTAINER_API_KEY`; it never loads `VAST_API_KEY`
-or an owner signing key. Provider and native errors remain opaque.
+liability and arm independently surviving cleanup. The Linux agent requires UID
+65532, no-new-privileges and a connected local broker socket on stdin. It sets
+itself non-dumpable, verifies its identity inputs, then requests the per-instance
+credential with a single byte (1). The broker sends 1–4096 printable non-space
+ASCII bytes and closes the socket. The agent refuses `CONTAINER_API_KEY` in
+its environment. The provisioner passes only `PATH` and `CONTAINER_ID`.
+The model gets a clean environment and null stdin. Provider and native errors
+remain opaque. See [Vast worker isolation](../../deploy/container/README.md#worker-isolation)
+for kernel requirements.
 
 All three inputs must be explicitly selected canonical absolute regular files,
 mode 0600, owned by the effective user, with one link and no extended ACL. Their
@@ -475,20 +481,22 @@ The bounded public config schema is `m8s.vast-node/v1`:
 |---|---|
 | `instance_id`, `container_id` | Positive Vast instance ID and its identical decimal string; must match `CONTAINER_ID` |
 | `image_sha256` | Owner-admitted image digest, 64 lowercase hex characters |
-| `owner_endpoint`, `owner_signing_key`, `mesh_owner_id` | Pinned public iroh identity, public MP001 signing key and canonical owner ID |
-| `owner_address`, `bind_address` | Explicit direct UDP addresses with nonzero ports; owner address cannot be unspecified |
-| `trust` | Current canonical public trust/revocation snapshot |
+| `owner_endpoint`, `owner_signing_key`, `mesh_owner_id` | Pinned client iroh identity, public MP001 signing key and canonical owner ID derived from that key |
+| `owner_address`, `bind_address` | Nonzero owner address and fixed direct control bind `0.0.0.0:40100` |
+| `trust` | Current public trust/revocation snapshot. Additional trusted owners are refused. |
 | `program`, `gguf`, `material_root` | Absolute native binary, optional local GGUF, and new private material directory; its private parent must already exist. Flint uses `gguf: null` and a pinned native model reference; `model_pin` (bytes + SHA-256) is then mandatory, the child's `HF_HUB_CACHE` is `<material_root>/hf-cache`, and a size/digest mismatch stops the child, drives teardown and deletes that cache. |
 | `model` | Exact GGUF basename for local fixtures, or the admitted immutable Hugging Face reference when `gguf` is null. MeshLLM downloads the latter after bootstrap. |
 | `heartbeat_ttl_seconds`, `max_lifetime_seconds` | Positive bounded lease; TTL cannot exceed lifetime, lifetime cannot exceed 1800 seconds |
-| `port`, `console_port` | Distinct nonzero native listener ports |
+| `port`, `console_port` | Fixed native API `9337` and console `3131`, both unpublished |
 
 Before redemption, an authenticated exact-instance GET must observe the supplied
 instance as present. This establishes credential presence, not cryptographic proof
-of DELETE permission. The control endpoint uses direct authenticated iroh, keeping
-netmon and TLS enabled; it does not register a competing relay endpoint under the
-native node's identity. The original transport receipt, exact canonical signature
-verification and native node-ID check precede model-process startup.
+of DELETE permission. The control endpoint uses direct authenticated iroh with
+netmon and TLS enabled. Its handshake hook admits only the pinned client endpoint
+for both bootstrap and control, even if a delegated ACL were supplied. It does
+not register a competing relay endpoint under the native node's identity.
+The original transport receipt, exact canonical signature verification and
+native node-ID check precede model-process startup.
 
 Cleanup runs through the bounded worker. The supervisor handles child drain;
 material wipe remains unconfirmed until provider destruction removes the ephemeral
