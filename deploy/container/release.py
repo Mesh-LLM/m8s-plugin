@@ -33,7 +33,7 @@ SHA = re.compile(r'[0-9a-f]{64}')
 # on native or model inputs, so an agent-only change keeps their cache keys.
 NATIVE_FILES = ('native-source.json', 'artifact-sources.json', 'native-client-required-key.patch',
                 'Dockerfile.source', 'Dockerfile.flint', 'normalize_cuda_arch.py')
-MODEL_FILES = ('model-artifact.json', 'qwen38-model-artifact.json', 'flint-model-artifact.json')
+MODEL_FILES = ('model-artifact.json', 'qwen38-model-artifact.json', 'glimmer-model-artifact.json', 'flint-model-artifact.json')
 AGENT_FILES = ('Dockerfile.agent', 'Dockerfile.agent-update', 'artifacts.py')
 
 # Build contexts must never hold these. Names are matched per path component.

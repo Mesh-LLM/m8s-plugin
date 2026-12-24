@@ -34,7 +34,7 @@ def packet(stream):
     common.require(config['schema'] == 'm8s.token-join/v0')
     common.require(type(config['instance_id']) is int and 0 < config['instance_id'] < 2**64)
     common.require(type(config['lifetime_seconds']) is int and 1 <= config['lifetime_seconds'] <= 1500)
-    common.require(config['model'] == common.QWEN38_MODEL_REF)
+    common.require(config['model'] in (common.QWEN38_MODEL_REF, common.GLIMMER_MODEL_REF))
     for field, sizes in [('image_sha256', (64,)), ('mesh_id', (16, 32, 64))]:
         value = config[field]
         common.require(type(value) is str and len(value) in sizes and all(c in '0123456789abcdef' for c in value))

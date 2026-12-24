@@ -225,6 +225,14 @@ pub(super) async fn serve(
                     })
                     .map_err(|_| ERROR)?;
                     let answer = super::project(&bytes, model.served())?;
+                    if matches!(model, super::demo_model::DemoModel::Glimmer)
+                        && (answer["finish_reason"] != "stop"
+                            || answer["content"]
+                                .as_str()
+                                .is_none_or(|s| s.trim().is_empty()))
+                    {
+                        return Err("token-canary-incomplete");
+                    }
                     let status = tokio::task::block_in_place(|| client.check_target())?;
                     if !sole_worker(&status, id)? {
                         return Err("token-worker-left");

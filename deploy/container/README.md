@@ -13,7 +13,7 @@ explains the earlier certified private-fork demonstrations. They are not v0 proo
 `token_provision.py`, `token_status.py`, and the shared restricted SSH setup in `vast_provision.py`.
 It contains no model weights or owner signing key. Default plugin loading is
 disabled on the worker; the owner runs the m8s plugin. Mesh downloads the pinned
-Qwen artifact after receiving the join token over host-key-verified SSH stdin.
+Qwen or Glimmer artifact after receiving the join token over host-key-verified SSH stdin.
 
 Build the full native runtime, host, console and product archive using upstream
 `just` recipes from an exact main commit. The Linux builder needs the upstream
@@ -28,7 +28,7 @@ current main/toolchain pins and the single-GPU `GGML_CUDA_NCCL=OFF` build option
 The CUDA devel base auto-enables NCCL otherwise, but upstream's package validator
 does not include NCCL in its reviewed redistributables. The recipe keeps that
 validator unchanged. Its `product` target exports the upstream archives; it is
-not the worker image. It targets Linux x86_64, CUDA 12 and SM120 only. Export
+not the worker image. It targets Linux x86_64 and CUDA 12. SM120 is the default. For an experimental RTX 3090 build add `--build-arg M8S_CUDA_ARCH=86` to the builder command. See [Glimmer qualification](../../docs/GLIMMER.md). Export
 from an empty build context (the recipe fetches only public source/dependencies):
 
 ```sh

@@ -14,6 +14,8 @@ legacy read-only controller `status`. The pinned stock-Mesh workflow passed
 {"operation":"remove"}
 ```
 
+For the experimental [Glimmer profile](../docs/GLIMMER.md), the selected plan fixes the model and restricts offers to a single RTX 3090.
+
 The plugin inherits `M8S_CLI` and `M8S_V0_PLAN` from its host. These must select an
 owned executable and a private, explicit token-only launch plan; no request can
 change credentials, target files, image or financial policy. One durable attempt

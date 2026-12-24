@@ -1,0 +1,26 @@
+#!/bin/sh
+# Resolve and test a candidate plugin SDK without modifying the accepted pins.
+set -eu
+cd "$(dirname "$0")/.."
+candidate=ad237997506ee31297749f656483ab0c14fd093f
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+mkdir "$scratch/plugin"
+cp -R plugin/src plugin/Cargo.lock plugin/plugin.toml "$scratch/plugin/"
+# Point the path dependency at the real workspace so inherited metadata resolves.
+python3 - "$scratch/plugin/Cargo.toml" "$candidate" <<'PY'
+import json, pathlib, sys
+source = pathlib.Path('plugin/Cargo.toml').read_text()
+old = '2809443345ea8134db62a8b433f5bb2bb5f1d123'
+assert source.count(old) == 1
+pathlib.Path(sys.argv[1]).write_text(source.replace(old, sys.argv[2]).replace(
+    '"../crates/m8s-cli"', json.dumps(str(pathlib.Path('crates/m8s-cli').resolve()))))
+PY
+export CARGO_TARGET_DIR="$PWD/plugin/target/sdk-candidate"
+cd "$scratch/plugin"
+cargo build -j2
+cargo test --locked -j2
+cargo clippy --all-targets --locked -j2 -- -D warnings
+"$CARGO_TARGET_DIR/debug/m8s-plugin" --print-package-manifest > "$CARGO_TARGET_DIR/plugin-manifest.json"
+cp Cargo.lock "$CARGO_TARGET_DIR/Cargo.lock"
+printf 'SDK candidate %s compiled. Check the host handshake and worker independently.\n' "$candidate"

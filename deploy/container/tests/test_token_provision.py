@@ -18,6 +18,26 @@ class TokenProvisionTests(unittest.TestCase):
     def frame(self, config=None, token=b'synthetic-token'):
         data=json.dumps(config or self.config()).encode()
         return target.MAGIC+struct.pack('>I',len(data))+data+struct.pack('>I',len(token))+token
+    def test_glimmer_worker_uses_only_the_exact_pinned_file(self):
+        import hashlib
+        config = self.config()
+        config['model'] = target.common.GLIMMER_MODEL_REF
+        parsed, _ = target.packet(io.BytesIO(self.frame(config)))
+        self.assertIn(config['model'], target.command(parsed))
+        source, filename = config['model'].rsplit('/', 1)
+        repo, revision = source.split('@')
+        contract = json.loads((ROOT / 'glimmer-model-artifact.json').read_text())
+        self.assertEqual(repo, contract['model'])
+        canonical = dict(schema_version=1, source='hugging-face-gguf', repository=repo,
+                         revision=revision, files=[dict(path=filename, bytes=contract['bytes'],
+                                                       sha256=contract['sha256'])])
+        digest = hashlib.sha256(json.dumps(canonical, separators=(',', ':')).encode()).hexdigest()
+        for path in ['crates/m8s-cli/src/prototype/demo_model.rs', 'plugin/src/operator.rs']:
+            self.assertIn('local-gguf/sha256-' + digest, (ROOT.parents[1] / path).read_text())
+        for bad in [config['model'].replace(revision, 'main'), source+'/mmproj.gguf']:
+            with self.assertRaises(ValueError):
+                target.packet(io.BytesIO(self.frame(dict(config, model=bad))))
+
     def test_token_only_travels_in_private_frame(self):
         config,token=target.packet(io.BytesIO(self.frame()))
         self.assertEqual(token,b'synthetic-token')

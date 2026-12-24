@@ -61,6 +61,26 @@ struct Plan {
     policy: AdminBudget,
     request: BudgetRequest,
 }
+// Both published stock receipts identify Blackwell-only binaries. A new
+// digest still needs independent SM86 product and worker qualification.
+fn glimmer_image_candidate(image: &str) -> bool {
+    let Ok(stock) = serde_json::from_str::<serde_json::Value>(include_str!(
+        "../../../../deploy/container/stock-image.json"
+    )) else {
+        return false;
+    };
+    let Some((_, digest)) = image.rsplit_once("@sha256:") else {
+        return false;
+    };
+    digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && ["image", "live_accepted_image"].iter().all(|field| {
+            stock[*field]
+                .as_str()
+                .and_then(|pin| pin.rsplit_once("@sha256:"))
+                .is_some_and(|(_, old)| !old.eq_ignore_ascii_case(digest))
+        })
+}
 fn load(path: &Path) -> Result<Plan> {
     let bytes = super::super::models::load_bytes(path).map_err(|_| ERROR)?;
     if bytes.len() > 32768 {
@@ -68,7 +88,9 @@ fn load(path: &Path) -> Result<Plan> {
     }
     let p: Plan = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
     if (p.token_target.is_some()
-        && (p.attachment.is_some() || !matches!(p.model, DemoModel::Qwen38)))
+        && (p.attachment.is_some() || !matches!(p.model, DemoModel::Qwen38 | DemoModel::Glimmer)))
+        || (matches!(p.model, DemoModel::Glimmer)
+            && (p.tier != "glimmer-30b" || !glimmer_image_candidate(&p.image)))
         || !p.model.accepts_disk(p.disk_gb)
         || p.schema != "m8s.vast-demo/v1"
         || p.owner != p.policy.owner
@@ -630,7 +652,7 @@ async fn bootstrap(
     let result = store.with_bootstrapped_node(&endpoint,plan,&mut signer,&verifier,|_| async move {
         eprintln!("prototype stage: certificate-delivered-control-established");
         let completion = tokio::task::spawn_blocking(move || {
-            let discovered = super::model_wait::wait_exact(port,&[model.request_model(),model.served()],if matches!(model, DemoModel::Qwen38) { work_deadline } else { (Instant::now()+Duration::from_secs(300)).min(work_deadline) }).map_err(|_| m8s_bootstrap::Error::Unavailable)?;
+            let discovered = super::model_wait::wait_exact(port,&[model.request_model(),model.served()],if matches!(model, DemoModel::Qwen38 | DemoModel::Glimmer) { work_deadline } else { (Instant::now()+Duration::from_secs(300)).min(work_deadline) }).map_err(|_| m8s_bootstrap::Error::Unavailable)?;
             eprintln!("prototype stage: owner-routed-model-observed");
             if matches!(model, DemoModel::Flint) {
                 return super::benchmark::run(port, model.served(), work_deadline, &directory)
@@ -641,6 +663,9 @@ async fn bootstrap(
             let body = serde_json::to_vec(&request).map_err(|_| m8s_bootstrap::Error::Unavailable)?;
             let bytes = super::http::exchange(port,&body,(Instant::now()+Duration::from_secs(60)).min(work_deadline)).map_err(|_| m8s_bootstrap::Error::Unavailable)?;
             let value = super::project(&bytes,model.served()).map_err(|_| m8s_bootstrap::Error::Unavailable)?;
+            if matches!(model, DemoModel::Glimmer) && value["finish_reason"] != "stop" {
+                return Err(m8s_bootstrap::Error::Unavailable);
+            }
             eprintln!("prototype stage: owner-routed-inference-completed");
             Ok(serde_json::json!({"content":value["content"],"finish_reason":value["finish_reason"]}))
         }).await.map_err(|_| m8s_bootstrap::Error::Unavailable)??;
@@ -652,7 +677,19 @@ async fn bootstrap(
     result
 }
 
+// Missing --model preserves the original Qwen operator protocol.
+fn offer_profile(args: &[String]) -> Result<(&[String], DemoModel)> {
+    match args {
+        [rest @ .., flag, model] if flag == "--model" => match model.as_str() {
+            "glimmer-30b" => Ok((rest, DemoModel::Glimmer)),
+            "qwen3.8-27b" => Ok((rest, DemoModel::Qwen38)),
+            _ => Err("invalid-offer-model"),
+        },
+        _ => Ok((args, DemoModel::Qwen38)),
+    }
+}
 pub(super) fn quote(args: &[String]) -> Result<()> {
+    let (args, model) = offer_profile(args)?;
     if !matches!(args.len(), 8 | 10)
         || args[0] != "--credential-file"
         || args[2] != "--account"
@@ -672,7 +709,7 @@ pub(super) fn quote(args: &[String]) -> Result<()> {
             args[3].parse().map_err(|_| ERROR)?,
             Some(args[7].parse().map_err(|_| ERROR)?),
             args[5].parse().map_err(|_| ERROR)?,
-            DemoModel::Qwen38.requirements(),
+            model.requirements(),
             if args.len() == 10 {
                 Some(args[9].parse().map_err(|_| ERROR)?)
             } else {
@@ -685,6 +722,7 @@ pub(super) fn quote(args: &[String]) -> Result<()> {
 }
 
 pub(super) fn offers(args: &[String]) -> Result<()> {
+    let (args, model) = offer_profile(args)?;
     if args.len() != 4 || args[0] != "--credential-file" || args[2] != "--disk-gb" {
         return Err("invalid-offer-arguments");
     }
@@ -695,7 +733,7 @@ pub(super) fn offers(args: &[String]) -> Result<()> {
     })
     .map_err(|_| ERROR)?;
     let offers = client
-        .browse(disk, DemoModel::Qwen38.requirements())
+        .browse(disk, model.requirements())
         .map_err(|_| "vast-catalog-unavailable")?;
     println!("{}", serde_json::to_string(&offers).map_err(|_| ERROR)?);
     Ok(())
@@ -715,6 +753,7 @@ pub(super) fn preflight(args: &[String]) -> Result<()> {
         }
         match args[7].as_str() {
             "flint" => DemoModel::Flint,
+            "glimmer-30b" => DemoModel::Glimmer,
             "qwen3.8-27b" => DemoModel::Qwen38,
             _ => return Err("invalid-preflight-arguments"),
         }
@@ -809,7 +848,28 @@ fn bootstrap_category(error: &m8s_bootstrap::Error) -> &'static str {
 
 #[cfg(test)]
 mod allowance_tests {
-    use super::attempt_allowance;
+    use super::{DemoModel, attempt_allowance, glimmer_image_candidate, offer_profile};
+    #[test]
+    fn glimmer_offer_selection_and_legacy_image_refusal() {
+        let args = ["--disk-gb", "64", "--model", "glimmer-30b"].map(str::to_string);
+        let (rest, profile) = offer_profile(&args).unwrap();
+        assert_eq!(rest.len(), 2);
+        assert!(matches!(profile, DemoModel::Glimmer));
+        assert!(matches!(offer_profile(rest).unwrap().1, DemoModel::Qwen38));
+        assert!(offer_profile(&["--model".into(), "auto".into()]).is_err());
+        let stock: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../deploy/container/stock-image.json"
+        ))
+        .unwrap();
+        for field in ["image", "live_accepted_image"] {
+            assert!(!glimmer_image_candidate(stock[field].as_str().unwrap()));
+        }
+        assert!(!glimmer_image_candidate("example:latest"));
+        assert!(glimmer_image_candidate(&format!(
+            "example@sha256:{}",
+            "a".repeat(64)
+        )));
+    }
     #[test]
     fn retained_claims_do_not_become_new_spendable_credit() {
         assert_eq!(attempt_allowance(19_355_168, 13_355_168), Ok(6_000_000));

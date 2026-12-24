@@ -1,4 +1,5 @@
 //! Fixed demo profiles. Native download selection and served identity are distinct.
+use m8s_provider::vast::readonly::preflight::GpuTarget;
 #[derive(Clone, Copy, Default, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum DemoModel {
@@ -7,6 +8,8 @@ pub(super) enum DemoModel {
     Flint,
     #[serde(rename = "qwen3.8-27b")]
     Qwen38,
+    #[serde(rename = "glimmer-30b")]
+    Glimmer,
 }
 impl DemoModel {
     pub(super) fn label(self) -> &'static str {
@@ -14,16 +17,20 @@ impl DemoModel {
             Self::Qwen => "qwen2.5-0.5b-instruct-q4_k_m",
             Self::Flint => m8s_provider::vast::provision::FLINT_MODEL_REF,
             Self::Qwen38 => m8s_provider::vast::provision::QWEN38_MODEL_REF,
+            Self::Glimmer => m8s_provider::vast::provision::GLIMMER_MODEL_REF,
         }
     }
     pub(super) fn gguf(self) -> Option<String> {
         match self {
             Self::Qwen => Some(format!("/models/{}.gguf", self.label())),
-            Self::Flint | Self::Qwen38 => None,
+            Self::Flint | Self::Qwen38 | Self::Glimmer => None,
         }
     }
     pub(super) fn served(self) -> &'static str {
         match self {
+            Self::Glimmer => {
+                "local-gguf/sha256-3a88e8242222facbfb35e6bef3e11132ef7454fc76d7b5070ba40ed2b566cf16"
+            }
             Self::Qwen => {
                 "local-gguf/sha256-74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
             }
@@ -44,6 +51,9 @@ impl DemoModel {
             Self::Qwen38 => {
                 "unsloth/Qwen3.8-27B-GGUF@4ca720788d1e01f1bff70c033e0d0028fd02e502:UD-Q4_K_M"
             }
+            Self::Glimmer => {
+                "meta-models/Muse-Glimmer-30B-GGUF@70bf1b61ac09f91b24d39038091b41c582bc5d7a:Q4_K_M"
+            }
             Self::Qwen | Self::Flint => self.served(),
         }
     }
@@ -57,26 +67,37 @@ impl DemoModel {
         if matches!(self, Self::Qwen38) {
             request["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
         }
+        if matches!(self, Self::Glimmer) {
+            request["max_tokens"] = serde_json::json!(512);
+            request["reasoning_effort"] = serde_json::json!("low");
+        }
         request
     }
     pub(super) fn accepts_disk(self, disk_gb: u32) -> bool {
-        !matches!(self, Self::Qwen38) || disk_gb >= 64
+        !matches!(self, Self::Qwen38 | Self::Glimmer) || disk_gb >= 64
     }
     pub(super) fn transfer_reserve_gb(self, disk_gb: u32) -> u64 {
         match self {
             // Cover native model/cache traffic, metadata, image pull and
             // transfer framing separately from the disk allocation. The pinned
-            // non-sharded artifact has one 16.465 GB file. 64 GB covers two
-            // full download paths plus the <13 GB unpacked image and >18 GB headroom;
-            // Hub/Xet request retries and draft downloads are disabled; token v0
-            // may restart a failed model download once within the original deadline.
-            Self::Qwen38 => 64,
+            // non-sharded artifact has one file under 17 GB. 64 GB covers two
+            // full download paths plus the <13 GB unpacked image and >17 GB headroom;
+            // token v0 allows one bounded model restart and disables drafts.
+            Self::Qwen38 | Self::Glimmer => 64,
             Self::Qwen | Self::Flint => u64::from(disk_gb),
         }
     }
     pub(super) fn requirements(self) -> m8s_provider::vast::readonly::preflight::Requirements {
         match self {
             Self::Qwen => Default::default(),
+            Self::Glimmer => m8s_provider::vast::readonly::preflight::Requirements {
+                max_compute_hourly: 400_000,
+                max_transfer_micro_usd_per_gb: 4000,
+                min_gpu_memory_mib: 24000,
+                min_host_memory_mib: 32000,
+                min_download_mbps: 500,
+                gpu: GpuTarget::Rtx3090,
+            },
             Self::Qwen38 => m8s_provider::vast::readonly::preflight::Requirements {
                 // Search ceiling only; durable all-in admission still limits
                 // each attempt to the operator's selected total allowance.
@@ -85,7 +106,7 @@ impl DemoModel {
                 min_gpu_memory_mib: 48000,
                 min_host_memory_mib: 128000,
                 min_download_mbps: 500,
-                blackwell_sm120: true,
+                gpu: GpuTarget::Blackwell,
             },
             Self::Flint => m8s_provider::vast::readonly::preflight::Requirements {
                 max_compute_hourly: 3_000_000,
@@ -93,7 +114,7 @@ impl DemoModel {
                 min_gpu_memory_mib: 48000,
                 min_host_memory_mib: 64000,
                 min_download_mbps: 4000,
-                blackwell_sm120: true,
+                gpu: GpuTarget::Blackwell,
             },
         }
     }
@@ -102,6 +123,23 @@ impl DemoModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glimmer_uses_the_pinned_ampere_profile() {
+        let model: DemoModel = serde_json::from_value(serde_json::json!("glimmer-30b")).unwrap();
+        assert_eq!(model.requirements().gpu, GpuTarget::Rtx3090);
+        assert_eq!(model.requirements().max_compute_hourly, 400_000);
+        assert!(!model.accepts_disk(63));
+        assert!(model.accepts_disk(64));
+        assert_eq!(model.transfer_reserve_gb(64), 64);
+        assert!(model.gguf().is_none());
+        let (source, _) = model.label().rsplit_once('/').unwrap();
+        assert_eq!(
+            model.completion_request()["model"],
+            format!("{source}:Q4_K_M")
+        );
+        assert_ne!(model.served(), model.request_model());
+    }
 
     #[test]
     fn exact_model_is_opt_in_and_never_the_historical_fixture() {
@@ -158,7 +196,7 @@ mod tests {
         assert_eq!(requirements.max_compute_hourly, 3_000_000);
         assert_eq!(requirements.max_transfer_micro_usd_per_gb, 4000);
         assert_eq!(requirements.min_download_mbps, 500);
-        assert!(requirements.blackwell_sm120);
+        assert_eq!(requirements.gpu, GpuTarget::Blackwell);
         assert_eq!(
             model.completion_request()["chat_template_kwargs"]["enable_thinking"],
             false

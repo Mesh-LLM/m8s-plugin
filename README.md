@@ -1,5 +1,7 @@
 # m8s-plugin
 
+[Experimental Glimmer 30B and RTX 3090 setup](docs/GLIMMER.md) · Pending live qualification
+
 <a href="docs/assets/qwen27-demo.mp4"><img src="docs/assets/qwen27-demo.gif" width="640" alt="Live demo: book a GPU, inspect the mesh, chat with Qwen 27B, and release compute"></a>
 
 [Watch the one-minute demo](docs/assets/qwen27-demo.mp4) · [30-second GIF](docs/assets/qwen27-demo.gif) · [Acceptance evidence](docs/V0_ACCEPTANCE.md)

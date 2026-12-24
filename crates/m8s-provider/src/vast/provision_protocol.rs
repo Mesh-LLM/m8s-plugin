@@ -22,6 +22,8 @@ pub const FLINT_MODEL_REF: &str =
 pub const QWEN38_MODEL_REF: &str =
     "unsloth/Qwen3.8-27B-GGUF@4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-Q4_K_M.gguf";
 
+pub const GLIMMER_MODEL_REF: &str = "meta-models/Muse-Glimmer-30B-GGUF@70bf1b61ac09f91b24d39038091b41c582bc5d7a/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf";
+
 /// Pinned size and SHA-256 of a model file MeshLLM resolves at node start. Must
 /// equal `deploy/container/*-model-artifact.json` (checked by a unit test).
 pub fn pinned_model(model_ref: &str) -> Option<(u64, [u8; 32])> {
@@ -33,6 +35,10 @@ pub fn pinned_model(model_ref: &str) -> Option<(u64, [u8; 32])> {
         QWEN38_MODEL_REF => (
             16_464_440_224,
             "322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482",
+        ),
+        GLIMMER_MODEL_REF => (
+            16_756_683_904,
+            "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e",
         ),
         _ => return None,
     };
@@ -50,6 +56,10 @@ mod pin_tests {
     #[test]
     fn pins_match_checked_in_artifact_contracts() {
         for (reference, contract) in [
+            (
+                GLIMMER_MODEL_REF,
+                include_str!("../../../../deploy/container/glimmer-model-artifact.json"),
+            ),
             (
                 FLINT_MODEL_REF,
                 include_str!("../../../../deploy/container/flint-model-artifact.json"),
