@@ -112,12 +112,14 @@ pub(super) fn validate_offer(config: &Config, offer: &Offer) -> Result<()> {
 }
 pub(super) fn offers(
     config: &Config,
+    platform_parent: &str,
+    quota_parent: &str,
     platforms: Vec<wire::Platform>,
     quotas: Vec<wire::Quota>,
 ) -> Result<Vec<Offer>> {
     let mut available = BTreeMap::new();
     for quota in quotas {
-        if quota.metadata.parent_id != config.project {
+        if quota.metadata.parent_id != quota_parent {
             return Err(Error::Invalid);
         }
         if quota.spec.region != config.region {
@@ -149,7 +151,7 @@ pub(super) fn offers(
     let mut seen = BTreeSet::new();
     let mut result = Vec::new();
     for platform in platforms {
-        if platform.metadata.parent_id != config.project
+        if platform.metadata.parent_id != platform_parent
             || !seen.insert(platform.metadata.name.clone())
         {
             return Err(Error::Invalid);

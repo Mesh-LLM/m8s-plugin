@@ -12,6 +12,7 @@ struct Fixture {
     pages: VecDeque<(&'static str, Result<wire::Page<wire::Vm>>)>,
     platforms: Option<wire::Page<wire::Platform>>,
     quotas: Option<wire::Page<wire::Quota>>,
+    quota_parent: Option<String>,
     creates: usize,
     deletes: Vec<String>,
     accept_create: bool,
@@ -38,7 +39,10 @@ impl Transport for Fixture {
         self.platforms.take().ok_or(Error::Unavailable)
     }
     fn quotas(&mut self, project: &str, token: &str) -> Result<wire::Page<wire::Quota>> {
-        assert_eq!(project, "project-fixture");
+        assert_eq!(
+            project,
+            self.quota_parent.as_deref().unwrap_or("project-fixture")
+        );
         assert_eq!(token, "");
         self.quotas.take().ok_or(Error::Unavailable)
     }
@@ -357,4 +361,32 @@ fn omitted_protojson_zero_usage_is_a_valid_known_zero() {
             .len(),
         2
     );
+}
+
+#[test]
+fn regional_catalog_keeps_inventory_in_the_selected_project() {
+    let transport = Fixture {
+        quota_parent: Some("tenant-fixture".into()),
+        platforms: Some(page(
+            &PLATFORMS.replace("project-fixture", "public-fixture"),
+        )),
+        quotas: Some(page(&QUOTAS.replace("project-fixture", "tenant-fixture"))),
+        pages: [(
+            "",
+            Ok(page(
+                &INSTANCES.replace("project-fixture", "public-fixture"),
+            )),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let mut provider = Nebius::read_only_with_catalog(
+        config(),
+        transport,
+        "public-fixture".into(),
+        "tenant-fixture".into(),
+    )
+    .unwrap();
+    assert_eq!(provider.search().unwrap().len(), 2);
+    assert!(provider.list_owned("owner-fixture").is_err());
 }

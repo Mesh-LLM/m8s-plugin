@@ -19,6 +19,42 @@ MODEL = "unsloth/Qwen3.8-27B-GGUF@4ca720788d1e01f1bff70c033e0d0028fd02e502"
 FILE = MODEL + "/Qwen3.8-27B-UD-Q4_K_M.gguf"
 ALIAS = MODEL + ":UD-Q4_K_M"
 SERVED = "local-gguf/sha256-7756e8943d5ec98b1cd76895d33d20b8c8bf7609a71540fc9b6fa512bdedd0de"
+BLOB = "322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482"
+# Stock 0.80 resolves HF-backed files to a runtime name. Bind that name to
+# the actual model bytes and the exact worker before making the owner POST.
+PROBE = """import hashlib, json, os, time, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def hosted():
+    with opener.open('http://127.0.0.1:3131/api/status', timeout=2) as r:
+        status = json.loads(r.read(65536))
+    models = status['hosted_models']
+    if len(models) != 1 or not models[0]:
+        raise ValueError()
+    return models[0]
+for _ in range(120):
+    try:
+        model = hosted()
+        break
+    except Exception:
+        time.sleep(1)
+else:
+    raise SystemExit(1)
+paths = set()
+for root, dirs, files in os.walk('/var/lib/m8s'):
+    for name in files:
+        path = os.path.realpath(os.path.join(root,name))
+        if os.path.isfile(path) and os.path.getsize(path) == 16464440224:
+            paths.add(path)
+if len(paths) != 1:
+    raise SystemExit(1)
+digest = hashlib.sha256()
+with open(paths.pop(),'rb') as f:
+    for block in iter(lambda: f.read(4*1024**2), b''):
+        digest.update(block)
+if hosted() != model:
+    raise SystemExit(1)
+print(digest.hexdigest(), hashlib.sha256(model.encode()).hexdigest())
+"""
 IMAGE = r"ghcr\.io/mesh-llm/[a-z0-9_-]+@sha256:[0-9a-f]{64}"
 LOCAL = r"sha256:[0-9a-f]{64}"
 VM = r"computeinstance-[A-Za-z0-9-]{1,112}"
@@ -184,16 +220,32 @@ def cloud(plan, directory):
     else:
         require(re.fullmatch(IMAGE, image))
         delivery = f"timeout 420 docker pull {image}"
+    gpu = {"b300": "B300", "rtx6000": "RTX PRO 6000", "rtx6000-uk": "RTX PRO 6000"}[plan.get("profile", "b300")]
     script = f"""#!/bin/bash
 set -euo pipefail
+trap 'echo "M8S_SETUP_FAILED {owner} line=$LINENO" >/dev/ttyS0' ERR
 systemd-run --unit=m8s-stop --on-active=18m /sbin/poweroff
 vm=$(curl -fsS --noproxy '*' --max-time 5 -H 'Metadata: true' http://metadata.nebius.internal/v1/instance-data/id)
 [[ "$vm" =~ ^computeinstance-[a-zA-Z0-9-]+$ ]]
-[[ $(nvidia-smi --query-gpu=name --format=csv,noheader) == *B300* ]]
+[[ $(nvidia-smi --query-gpu=name --format=csv,noheader) == *"{gpu}"* ]]
+if ! command -v docker >/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  timeout 120 apt-get update -qq
+  timeout 150 apt-get install -y -qq docker.io
+fi
+systemctl start docker
+if ! docker info --format '{{{{json .Runtimes}}}}' | grep -q '"nvidia"'; then
+  nvidia-ctk runtime configure --runtime=docker
+  systemctl restart docker
+fi
 {delivery}
 docker run -d --name m8s --gpus all -p 2222:2222 -p 40100:40100/udp \\
   -e CONTAINER_ID="$vm" -e M8S_PROVISION_SSH_KEY='{pub}' {image} serve-nebius
-host=$(timeout 60 docker logs -f m8s 2>/dev/null | grep -m1 '^M8S_PROVISION_HOST_KEY_V1 ' || true)
+for attempt in {{1..60}}; do
+  host=$(docker logs m8s 2>/dev/null | grep -m1 '^M8S_PROVISION_HOST_KEY_V1 ' || true)
+  if [[ -n "$host" ]]; then break; fi
+  sleep 1
+done
 [[ -n "$host" ]]
 echo "M8S_STOCK {owner} $vm {image} $host" >/dev/ttyS0
 # Require substantial GPU residency by a process in this exact container.
@@ -201,7 +253,11 @@ while docker inspect -f '{{{{.State.Running}}}}' m8s | grep -qx true; do
   pids=$(docker top m8s -eo pid | awk 'NR > 1 {{print $1}}')
   while read -r pid mib; do
     if [[ "$mib" =~ ^[0-9]+$ ]] && ((mib >= 8192)) && grep -qx "$pid" <<<"$pids"; then
-      echo "M8S_GPU {owner} $vm {image} resident" >/dev/ttyS0
+      proof=$(docker exec -i m8s python3 - <<'PROBE'
+{PROBE}
+PROBE
+)
+      echo "M8S_GPU {owner} $vm {image} resident $proof" >/dev/ttyS0
       exit 0
     fi
   done < <(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits | tr -d ',')
@@ -221,11 +277,17 @@ def serial_lines(client, plan, vm, logs, prefix):
                        origin=logs)["data"]
     for stream in data["result"]:
         for _, line in stream["values"]:
+            envelope = {}
             if line.startswith("{"):
-                line = json.loads(line).get("message", "")
+                envelope = json.loads(line)
+                line = envelope.get("message", "")
+            if f'M8S_SETUP_FAILED {plan["owner"]} ' in line:
+                raise ValueError("worker setup failed")
             if line.startswith(prefix):
                 labels = stream["stream"]
-                require(vm in (labels.get("instance_id"), labels.get("resource_id")))
+                ids = {src[k] for src in (labels, envelope) for k in
+                       ("sp_resource_id", "instance_id", "resource_id", "instanceId", "resourceId") if k in src}
+                require(ids == {vm})
                 yield line[len(prefix):].strip()
 
 
@@ -240,10 +302,36 @@ def host_key(client, plan, vm, logs, upload=False):
 
 def gpu_resident(client, plan, vm, logs):
     prefix = f'M8S_GPU {plan["owner"]} {vm} {plan["worker_image"]} '
-    return "resident" in serial_lines(client, plan, vm, logs, prefix)
+    proofs = set(serial_lines(client, plan, vm, logs, prefix))
+    if not proofs:
+        return None
+    require(len(proofs) == 1)
+    state, blob, hosted = proofs.pop().split()
+    require(state == "resident" and blob == BLOB and re.fullmatch("[0-9a-f]{64}", hosted))
+    return hosted
 
 
-def canary(target, worker, child, deadline):
+def completion_facts(answer):
+    """Project only bounded public validation facts, never provider response text."""
+    model = answer.get("model")
+    choices = answer.get("choices")
+    single = type(choices) is list and len(choices) == 1 and type(choices[0]) is dict
+    choice = choices[0] if single else {}
+    message = choice.get("message")
+    message = message if type(message) is dict else {}
+    content = message.get("content")
+    text = content.encode() if type(content) is str and content.strip() else b""
+    identity = model if model in (SERVED, ALIAS, FILE, MODEL.split("@")[0] + ":UD-Q4_K_M") or (
+        type(model) is str and re.fullmatch(r"local-gguf/sha256-[0-9a-f]{16,64}", model)) else "unknown"
+    return {"response_model": identity, "single_choice": single, "error": answer.get("error") is not None,
+            "index_zero": type(choice.get("index")) is int and choice["index"] == 0,
+            "assistant": message.get("role") == "assistant",
+            "finished": choice.get("finish_reason") in ("stop", "length"),
+            "reasoning_present": bool(message.get("reasoning_content")),
+            "answer_bytes": len(text), "answer_sha256": hashlib.sha256(text).hexdigest()}
+
+
+def canary(target, worker, child, deadline, evidence=None, hosted_digest=None):
     while time.time() < deadline - 65:
         require(child.poll() is None)
         if check(target, worker):
@@ -251,18 +339,26 @@ def canary(target, worker, child, deadline):
             matches = [m["id"] for m in models if m["id"] in (ALIAS, SERVED)]
             if matches:
                 require(check(target, worker))
+                print("Owner discovered Qwen on sole peer", flush=True)
                 answer = local(target["api_port"], "/v1/chat/completions", {
-                    "model": matches[0], "stream": False, "max_tokens": 48,
+                    "model": matches[0], "stream": False, "max_tokens": 512,
                     "chat_template_kwargs": {"enable_thinking": False},
-                    "messages": [{"role": "user", "content": "Explain a mesh network in one sentence."}]})
-                require(answer.get("error") is None and answer["model"] == SERVED
-                        and len(answer["choices"]) == 1)
-                choice = answer["choices"][0]
-                require(type(choice["index"]) is int and choice["index"] == 0
-                        and choice["finish_reason"] in ("stop", "length")
-                        and choice["message"]["role"] == "assistant"
-                        and type(choice["message"]["content"]) is str and choice["message"]["content"].strip()
-                        and len(choice["message"]["content"].encode()) <= 32768)
+                    "messages": [{"role": "user", "content": "In one short sentence, explain what a mesh network is."}]})
+                facts = completion_facts(answer)
+                if evidence is not None:
+                    evidence.update(facts)
+                    print("Completion checks", json.dumps(facts), flush=True)
+                response_model = answer.get("model")
+                require(type(response_model) is str and 0 < len(response_model) <= 512)
+                response_digest = hashlib.sha256(response_model.encode()).hexdigest()
+                if hosted_digest is not None:
+                    require(evidence is not None and response_digest == hosted_digest)
+                    evidence.update(hosted_name_sha256=response_digest, gguf_sha256=BLOB)
+                else:
+                    require(response_model == SERVED)
+                require(not facts["error"]
+                        and facts["single_choice"] and facts["index_zero"] and facts["assistant"]
+                        and facts["finished"] and 0 < facts["answer_bytes"] <= 32768)
                 require(check(target, worker) and child.poll() is None and time.time() < deadline)
                 return matches[0]
         time.sleep(2)
@@ -304,7 +400,7 @@ def transfer(plan, directory, row, host, path):
                        check=True, timeout=min(remaining, 580))
 
 
-def join(plan, directory, target, token, row, host):
+def join(plan, directory, target, token, row, host, proof):
     vm = row["metadata"]["id"]
     cmd = ssh(plan, directory, row, host)
     check(target)
@@ -335,10 +431,22 @@ def join(plan, directory, target, token, row, host):
             worker = ack["node_id"]
             require(ack["schema"] == "m8s.token-worker/v0" and ack["certificate_verified"] is False
                     and ack["mesh_id"] == target["mesh_id"] and re.fullmatch(r"[a-f0-9]{10}|[a-f0-9]{64}", worker))
-            discovered = canary(target, worker, child, deadline)
+            print("Worker acknowledged selected mesh", flush=True)
+            evidence = {}
+            while time.time() < deadline - 65:
+                require(child.poll() is None)
+                hosted_digest = proof()
+                if hosted_digest:
+                    break
+                time.sleep(4)
+            else:
+                raise TimeoutError()
+            print("Verified GPU residency and pinned GGUF bytes", flush=True)
+            discovered = canary(target, worker, child, deadline, evidence, hosted_digest)
             return {"schema": "m8s.nebius-token-inference/v0", "success": True, "instance_id": vm,
-                    "node_id": worker, "mesh_id": target["mesh_id"], "model": SERVED,
-                    "discovered": discovered, "certificate_verified": False, "image": plan["worker_image"]}
+                    "node_id": worker, "mesh_id": target["mesh_id"], "source_identity": SERVED,
+                    "gpu_residency_observed": True,
+                    "completion": evidence, "discovered": discovered, "certificate_verified": False, "image": plan["worker_image"]}
         finally:
             if child.poll() is None:
                 child.kill()

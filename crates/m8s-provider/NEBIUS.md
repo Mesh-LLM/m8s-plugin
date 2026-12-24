@@ -11,9 +11,16 @@ supplier call. `Nebius::fixture_only` enables a deliberately incomplete syntheti
 create protocol and synthetic delete operation for tests. The HTTPS transport does
 not implement either mutation, even if passed to the fixture constructor. The separate
 [operator runner](../../tools/nebius-smoke/README.md) exchanges service-account
-tokens, provisions a single B300, and verifies cleanup. Build the CLI with
+tokens, provisions one B300 or RTX PRO 6000, and verifies cleanup. Build the CLI with
 `prototype-nebius` to include this runner. The normal daemon keeps its live
 launch gate closed. The smoke VM receives no account credentials.
+
+For live discovery, construct `Nebius::read_only_with_catalog` with the
+regional public image parent from the pinned image metadata and the tenant
+ID for quota allowances. The platform list query selects the user's project.
+Its rows belong to the regional image project. Instance lookups always require
+the original user project. The single-parent constructor remains available
+for transports where all three parent IDs coincide.
 
 ## Stock Mesh qualification path
 
@@ -27,11 +34,11 @@ commands on one VM. Worker teardown removes its authorized key and the
 owner deletes the temporary private key. The provider can inspect the invite
 and inference data. Use a disposable mesh and retire its invitation afterward.
 
-The SDK adapter in `plugin/src/operator.rs` still uses Vast offer and machine
-numbers. Nebius IDs stay strings and do not enter that adapter. The shared
-worker protocol and canary checks are available in the explicit operator
-command only. No production plugin booking, live stock inference or certificate
-claim is made here.
+The [plugin adapter](../../plugin/README.md#nebius-gpu-qualification)
+selects this one-shot path only with a private Nebius qualification plan.
+The operator's numeric handles select fixed GPU profiles. Nebius resource IDs
+stay strings. A successful canary initiates teardown immediately. This mode
+does not advertise an open interactive booking or certificate verification.
 
 ## Experimental native node
 

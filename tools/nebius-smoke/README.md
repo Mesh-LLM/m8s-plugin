@@ -28,7 +28,7 @@ Use the provider's recommended CUDA 13 image, pinned by its current image ID.
 
 Build from the workspace root on Unix with `/usr/bin/python3` and OpenSSL.
 The CLI embeds the runner and guest. Preflight exchanges a token and reads
-the image, subnet, project platform, tenant GPU, VM and disk count allowances and inventories. It cannot
+the image, subnet, project platform, tenant GPU, VM, disk count, Network SSD byte capacity and public IPv4 allowances, and inventories. It cannot
 verify capacity, delete permission, or final billing.
 
 ```sh
@@ -138,12 +138,26 @@ credentials to the VM.
 Before a paid attempt, confirm active tenant/project, disk capacity and IP
 quota, current [compute and disk rates](https://docs.nebius.com/compute/resources/pricing),
 [network rates](https://nebius.com/prices), taxes, and outstanding liabilities.
-Use a fresh CUDA 13 B300 image with Docker, NVIDIA Container Toolkit, SSH,
+Use a fresh CUDA 13 GPU image with Docker, NVIDIA Container Toolkit, SSH,
 curl and systemd. Verify the actual serial stream labels bind the VM ID and
 that owner upload bandwidth fits the 580-second transfer deadline. A local
 archive of 1.85 GB needs over 26 Mbps before overhead. The run requires
 empty project VM, disk and allocation inventories. Keep the key valid and
 the owner awake and online through cleanup.
+
+The `preflight` and `mesh` commands accept three fixed single-GPU profiles.
+Choose the same profile for both steps and select the project, public image
+and subnet in its exact region. The standalone historical `launch` stays B300-only.
+
+| Profile | Region | Platform | Preset | Compute reserve including cleanup |
+| --- | --- | --- | --- | --- |
+| `--profile b300` (default) | us-north1 | gpu-b300-sxm | 1gpu-24vcpu-346gb | $4.75 |
+| `--profile rtx6000` | us-central1 | gpu-rtx6000 | 1gpu-24vcpu-218gb | $0.90 |
+| `--profile rtx6000-uk` | uk-south2 | gpu-rtx6000-a | 1gpu-24vcpu-218gb | $0.90 |
+
+Serial markers must match the attempt owner, exact instance and digest.
+Nebius supplies the VM identity in the `sp_resource_id` stream label.
+Missing or conflicting identity evidence prevents SSH delivery.
 
 Use `mesh` in place of `launch` with the same account, image, subnet,
 private attempt directory, unique authorization and budget arguments above.
@@ -154,7 +168,10 @@ The single CREATE follows a detached cleanup acknowledgement. The owner
 checks the running resource, image-bound serial pin, selected mesh, sole
 remote peer, Qwen discovery and exact native completion identity. A separate
 serial observation requires a container process with at least 8192 MiB of
-GPU memory. This is residency evidence, not kernel profiling. The run
+GPU memory. The worker hashes the unique 16,464,440,224-byte GGUF and
+checks its sole hosted name before and after hashing. The owner checks the
+pinned file digest and requires the returned model name to hash to the
+worker's reported name. GPU residency alone cannot prove execution. The run
 requests destruction immediately after the canary or on failure, then
 requires all three inventories empty. Retire the disposable owner mesh
 after use. Deleting a local token file does not revoke an invite.

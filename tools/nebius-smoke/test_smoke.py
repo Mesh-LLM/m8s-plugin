@@ -97,6 +97,18 @@ class SafetyTests(unittest.TestCase):
         journal = json.loads((self.directory / "cleanup-journal.json").read_text())
         self.assertEqual(journal["disks"], ["disk-owned"])
 
+    def test_shared_catalog_parent_never_authorizes_project_resources(self):
+        client = smoke.Client(dict(self.plan, region="us-north1"))
+        row = {"metadata": {"id": "platform", "parentId": "public", "region": "us-north1"}}
+        client.call = lambda path: {"items": [row]}
+        self.assertEqual(client.inventory("platforms", catalog_parent="public"), [row])
+        for kind in ("instances", "disks", "allocations"):
+            with self.assertRaises(smoke.Refused):
+                client.inventory(kind, catalog_parent="public")
+        row["metadata"]["region"] = "other"
+        with self.assertRaises(smoke.Refused):
+            client.inventory("platforms", catalog_parent="public")
+
     def test_partial_inventory_and_duplicates_fail_closed(self):
         for value in [{"error": "fixture"}, {"items": [self.row("id"), self.row("id")]}]:
             client = smoke.Client(self.plan)

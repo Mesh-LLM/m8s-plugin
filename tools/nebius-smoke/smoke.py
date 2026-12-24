@@ -118,7 +118,7 @@ class Client:
         return self.raw(origin + path, method, data,
                         {"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
 
-    def inventory(self, kind):
+    def inventory(self, kind, *, catalog_parent=None):
         prefix = "/vpc/v1/" if kind == "allocations" else "/compute/v1/"
         page = ""
         seen, ids, rows = set(), set(), []
@@ -134,7 +134,14 @@ class Client:
             for row in value.get("items", []):
                 md = row["metadata"]
                 ident = component(md["id"])
-                if md["parentId"] != self.plan["project"] or ident in ids:
+                # The platform catalog belongs to the regional public image project.
+                # The list request still selects the user's project.
+                parent = self.plan["project"]
+                if kind == "platforms" and catalog_parent:
+                    parent = catalog_parent
+                    if md.get("region") != self.plan["region"]:
+                        raise Refused("unexpected platform region")
+                if md["parentId"] != parent or ident in ids:
                     raise Refused("foreign or duplicate inventory row")
                 ids.add(ident)
                 rows.append(row)
@@ -250,6 +257,10 @@ def cleanup(client, plan, directory):
     return True
 
 
+def cancelled(plan):
+    return "control_directory" in plan and (Path(plan["control_directory"]) / "down-requested").exists()
+
+
 def reaper(directory):
     plan = json.loads((directory / "plan.json").read_text())
     client = Client(plan)
@@ -261,6 +272,10 @@ def reaper(directory):
     write(directory / "reaper-ready.json", {"owner": plan["owner"], "deadline": plan["deadline"],
           "pid": os.getpid(), "plan_sha256": hashlib.sha256((directory / "plan.json").read_bytes()).hexdigest()})
     while not (directory / "cleanup-requested.json").exists() and time.time() < plan["deadline"]:
+        # No independent early exit before intent. A cancellation racing
+        # CREATE must never make the reaper certify pre-CREATE emptiness.
+        if cancelled(plan) and (directory / "operation.json").exists():
+            break
         time.sleep(1)
     while True:
         try:
@@ -339,16 +354,26 @@ def log_result(client, plan, start, instance):
     return None
 
 
+# Fixed one-GPU profiles. Region, device, quota and price change together.
+PROFILES = {
+    "b300": ("us-north1", "gpu-b300-sxm", "1gpu-24vcpu-346gb", "compute.instance.gpu.b300", 9_500_000),
+    "rtx6000-uk": ("uk-south2", "gpu-rtx6000-a", "1gpu-24vcpu-218gb", "compute.instance.gpu.rtx6000", 1_800_000),
+    "rtx6000": ("us-central1", "gpu-rtx6000", "1gpu-24vcpu-218gb", "compute.instance.gpu.rtx6000", 1_800_000),
+}
+
+
 def make_plan(args):
     for value in [args.service_account, args.key_id, args.project, args.tenant, args.image, args.subnet]:
         component(value)
+    profile = getattr(args, "profile", "b300")
+    region, platform, preset, quota_name, _ = PROFILES[profile]
     start = int(time.time())
     plan = {"schema": "m8s.nebius-smoke-plan/v1", "owner": "m8s-smoke-" + secrets.token_hex(12),
-        "project": args.project, "tenant": args.tenant, "region": "us-north1",
+        "project": args.project, "tenant": args.tenant, "region": region, "profile": profile, "gpu_quota": quota_name,
         "service_account": args.service_account, "key_id": args.key_id,
         "private_key": str(Path(args.private_key).absolute()), "image": args.image,
         "subnet": args.subnet, "started_at": start, "deadline": start + 1200,
-        "platform": "gpu-b300-sxm", "preset": "1gpu-24vcpu-346gb", "disk_gib": 128}
+        "platform": platform, "preset": preset, "disk_gib": 128}
     return plan
 
 
@@ -359,16 +384,20 @@ def preflight(client, plan):
         md = resource["metadata"]
         if md["id"] != plan[field] or (field == "subnet" and md["parentId"] != plan["project"]):
             raise Refused("unexpected image or subnet")
-    platforms = [row for row in client.inventory("platforms")
+        if resource.get("status", {}).get("state") != "READY" or md.get("region") != plan["region"]:
+            raise Refused("image or subnet not ready in selected region")
+    platforms = [row for row in client.inventory("platforms", catalog_parent=component(md["parentId"]))
                  if row["metadata"]["name"] == plan["platform"]]
     if len(platforms) != 1:
-        raise Refused("B300 platform unavailable")
+        raise Refused("selected platform unavailable")
     spec = platforms[0]["spec"]
     presets = [p for p in spec["presets"] if p["name"] == plan["preset"]]
     if (len(presets) != 1 or presets[0]["resources"].get("gpuCount") != 1
-            or spec.get("gpuCountQuotaType") != "compute.instance.gpu.b300"):
+            or spec.get("gpuCountQuotaType") != plan["gpu_quota"]):
         raise Refused("single GPU preset or quota type unavailable")
-    for name in ("compute.instance.gpu.b300", "compute.instance.count", "compute.disk.count"):
+    for name, needed in ((plan["gpu_quota"], 1), ("compute.instance.count", 1),
+                         ("compute.disk.count", 1), ("compute.disk.size.network-ssd", 128 * 1024**3),
+                         ("vpc.ipv4-address.public.count", 1)):
         quota_path = "/quotas/v1/quota-allowances/get-by-name?" + urllib.parse.urlencode({
             "parentId": plan["tenant"], "region": plan["region"], "name": name})
         quota = client.call(quota_path)
@@ -378,7 +407,7 @@ def preflight(client, plan):
                 ["USAGE_STATE_USED", "USAGE_STATE_NOT_USED"] or
                 not re.fullmatch("[0-9]+", str(usage)) or
                 not re.fullmatch("[0-9]+", str(qs.get("limit"))) or
-                int(qs["limit"]) - int(usage) < 1):
+                int(qs["limit"]) - int(usage) < needed):
             raise Refused("active tenant allowance unavailable for " + name)
     baseline = {k: [i["metadata"]["id"] for i in client.inventory(k)]
                 for k in ["instances", "disks", "allocations"]}
@@ -387,11 +416,11 @@ def preflight(client, plan):
     return baseline
 
 
-def quote(budget, additional):
+def quote(budget, additional, profile="b300"):
     # Reserve 20 minutes of compute plus 10 minutes for delayed teardown.
     # Network SSD USD 0.071/GiB per 730 hours. Round up in micro-USD.
     # The additional reserve includes this floor, plus operator-priced contingencies.
-    hourly = 9_500_000
+    hourly = PROFILES[profile][-1]
     compute = (hourly * 1800 + 3599) // 3600
     storage = (71_000 * 128 * 1800 + 730 * 3600 - 1) // (730 * 3600)
     if not storage <= additional <= budget <= 2**63 - 1 or compute + additional > budget:
@@ -419,7 +448,18 @@ def launch(args):
         elif not re.fullmatch(stock.IMAGE, args.worker_image):
             raise Refused("local worker image requires private archive")
         args.selection = stock.prepare(args.token_target, args.worker_image)
-    reserve = quote(args.budget_micro_usd, args.additional_micro_usd)
+        if getattr(args, "control_directory", None):
+            control = Path(args.control_directory)
+            target = args.selection[0]
+            if (not control.is_absolute() or control.resolve() != control or not control.is_dir()
+                    or control.stat().st_uid != os.getuid() or control.stat().st_mode & 0o077
+                    or target["node_id"] != args.expected_node or target["mesh_id"] != args.expected_mesh):
+                raise Refused("invalid operator control or changed target")
+            plan.update(control_directory=str(control), operator_quote=component(args.operator_quote),
+                        target_node=target["node_id"], target_mesh=target["mesh_id"])
+            if cancelled(plan):
+                raise Refused("cancelled before launch")
+    reserve = quote(args.budget_micro_usd, args.additional_micro_usd, plan["profile"])
     directory = Path(args.directory)
     if not directory.is_absolute() or directory.resolve() != directory:
         raise Refused("canonical absolute attempt directory required")
@@ -498,7 +538,7 @@ def attempt(args, directory, plan, client, baseline, reserve):
     result = None
     failure = None
     try:
-        if time.time() + 300 >= plan["deadline"] or child.poll() is not None:
+        if cancelled(plan) or time.time() + 300 >= plan["deadline"] or child.poll() is not None:
             raise Refused("cleanup window no longer available; no create submitted")
         if mesh:
             stock.check(target)
@@ -516,6 +556,8 @@ def attempt(args, directory, plan, client, baseline, reserve):
         upload_pending = "archive_sha256" in plan
         print("Create submitted; independent cleanup armed", flush=True)
         while time.time() < plan["deadline"] - 150:
+            if cancelled(plan):
+                raise Refused("operator requested removal")
             current = client.call("/compute/v1/instances/operations/" + component(op["id"]))
             if current.get("id") != op["id"]:
                 raise Refused("create operation identity changed")
@@ -547,7 +589,9 @@ def attempt(args, directory, plan, client, baseline, reserve):
                                 if child.poll() is not None:
                                     raise Refused("lost cleanup custody")
                                 stock.check(target)
+                                print("Verified VM upload pin; transferring worker image", flush=True)
                                 stock.transfer(plan, directory, row, pin, args.worker_archive)
+                                print("Archive sent; waiting for worker pin", flush=True)
                                 upload_pending = False
                             time.sleep(5)
                             continue
@@ -555,19 +599,20 @@ def attempt(args, directory, plan, client, baseline, reserve):
                         if pin:
                             if child.poll() is not None:
                                 raise Refused("lost cleanup custody")
-                            result = stock.join(plan, directory, target, token, row, pin)
-                            # Provider log ingestion can lag. Never repeat token delivery or inference.
-                            while time.time() < plan["deadline"] - 90:
+                            print("Verified worker pin; starting token-only qualification", flush=True)
+                            def proof():
+                                if child.poll() is not None or cancelled(plan):
+                                    raise Refused("lost cleanup custody or cancelled")
                                 try:
-                                    if stock.gpu_resident(client, plan, instance, LOGS):
-                                        result["gpu_residency_observed"] = True
-                                        break
+                                    return stock.gpu_resident(client, plan, instance, LOGS)
                                 except Refused as e:
                                     if str(e) != "provider HTTP 404":
                                         raise
-                                time.sleep(3)
-                            else:
-                                raise Refused("worker GPU residency unconfirmed")
+                                    return None
+                            result = stock.join(plan, directory, target, token, row, pin, proof)
+                            if result.get("gpu_residency_observed") is not True:
+                                raise Refused("GPU proof missing")
+                            print("Owner canary passed", flush=True)
                     else:
                         result = log_result(client, plan, start, instance)
                 except Refused as e:
@@ -607,10 +652,16 @@ def main():
         p = sub.add_parser(command, allow_abbrev=False)
         for name in ["private-key", "service-account", "key-id", "project", "tenant", "image", "subnet"]:
             p.add_argument("--" + name, required=True)
+        if command in ("preflight", "mesh"):
+            p.add_argument("--profile", choices=PROFILES, default="b300")
         if command == "mesh":
             p.add_argument("--worker-image", required=True)
             p.add_argument("--worker-archive")
             p.add_argument("--token-target", required=True)
+            p.add_argument("--control-directory")
+            p.add_argument("--expected-node")
+            p.add_argument("--expected-mesh")
+            p.add_argument("--operator-quote")
         if command in ("launch", "mesh"):
             p.add_argument("--directory", required=True)
             p.add_argument("--authorization", required=True)

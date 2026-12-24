@@ -31,7 +31,7 @@ class Lifecycle(unittest.TestCase):
         self.plan = plan
         return self
 
-    def inventory(self, kind):
+    def inventory(self, kind, *, catalog_parent=None):
         if kind == "platforms":
             return [{"metadata": {"name": "gpu-b300-sxm"},
                      "spec": {"gpuCountQuotaType": "compute.instance.gpu.b300",
@@ -40,9 +40,10 @@ class Lifecycle(unittest.TestCase):
 
     def call(self, path, method="GET", body=None, origin=None):
         if path in ("/compute/v1/images/image", "/vpc/v1/subnets/subnet"):
-            return {"metadata": {"id": path.split("/")[-1], "parentId": "project"}}
+            return {"metadata": {"id": path.split("/")[-1], "parentId": "project", "region": "us-north1"},
+                    "status": {"state": "READY"}}
         if path.startswith("/quotas/"):
-            return {"spec": {"limit": self.quota},
+            return {"spec": {"limit": self.quota * (128 * 1024**3 if "network-ssd" in path else 1)},
                     "status": {"state": "STATE_ACTIVE", "usageState": "USAGE_STATE_NOT_USED"}}
         if method == "POST":
             self.assertEqual(path, "/compute/v1/instances")
@@ -104,7 +105,7 @@ class Lifecycle(unittest.TestCase):
         stock.cloud.return_value = "public-config"
         stock.host_key.return_value = "verified-host-key"
         stock.gpu_resident.return_value = True
-        stock.join.return_value = {"success": True, "certificate_verified": False}
+        stock.join.return_value = {"success": True, "gpu_residency_observed": True, "certificate_verified": False}
         return stock
 
     def test_stock_one_shot_and_teardown(self):
@@ -156,6 +157,36 @@ class Lifecycle(unittest.TestCase):
                 self.execute()
         self.assertFalse(self.submit)
         self.assertFalse(self.run.exists())
+
+    def test_operator_cancellation_or_changed_mesh_prevents_create(self):
+        stock = self.mesh()
+        self.args.control_directory = str(self.root)
+        self.args.expected_mesh = "a" * 16
+        self.args.expected_node = "b" * 10
+        self.args.operator_quote = "e" * 64
+        target = {"node_id": self.args.expected_node, "mesh_id": "other"}
+        stock.prepare.return_value = (target, b"synthetic-invite")
+        with patch.object(smoke, "stock", stock, create=True):
+            with self.assertRaisesRegex(smoke.Refused, "changed target"):
+                self.execute()
+            target["mesh_id"] = self.args.expected_mesh
+            (self.root / "down-requested").touch()
+            with self.assertRaisesRegex(smoke.Refused, "cancelled"):
+                self.execute()
+        self.assertFalse(self.submit)
+        self.assertFalse(self.run.exists())
+
+    def test_rtx6000_changes_price_region_and_quota_together(self):
+        self.args.profile = "rtx6000"
+        plan = smoke.make_plan(self.args)
+        self.assertEqual((plan["region"], plan["gpu_quota"], plan["preset"]),
+                         ("us-central1", "compute.instance.gpu.rtx6000", "1gpu-24vcpu-218gb"))
+        self.assertEqual(smoke.quote(1_250_000, 350_000, "rtx6000")["compute_reserve_micro_usd"], 900_000)
+        with self.assertRaises(smoke.Refused):
+            smoke.quote(1_250_000, 350_000, "b300")
+        with self.assertRaises(smoke.Refused):
+            self.execute()
+        self.assertFalse(self.submit)
 
     def test_storage_floor_included_once(self):
         floor = 6225

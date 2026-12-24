@@ -59,6 +59,7 @@ pub struct Nebius<T> {
     config: Config,
     transport: T,
     fixture_mutations: bool,
+    catalog_parents: Option<(String, String)>,
     launches: BTreeMap<String, Attempt>,
 }
 struct Attempt {
@@ -73,6 +74,22 @@ impl<T: Transport> Nebius<T> {
     pub fn read_only(config: Config, transport: T) -> Result<Self> {
         Self::new(config, transport, false)
     }
+    /// The regional platform list is requested in the user's project, but
+    /// returned rows belong to the public image project. GPU allowances
+    /// belong to the tenant. Neither parent can authorize VM operations.
+    pub fn read_only_with_catalog(
+        config: Config,
+        transport: T,
+        image_project: String,
+        tenant: String,
+    ) -> Result<Self> {
+        if !component(&image_project) || !component(&tenant) {
+            return Err(Error::Invalid);
+        }
+        let mut provider = Self::read_only(config, transport)?;
+        provider.catalog_parents = Some((image_project, tenant));
+        Ok(provider)
+    }
     fn new(config: Config, transport: T, fixture_mutations: bool) -> Result<Self> {
         if !component(&config.project) || !component(&config.owner) {
             return Err(Error::Invalid);
@@ -82,6 +99,7 @@ impl<T: Transport> Nebius<T> {
             config,
             transport,
             fixture_mutations,
+            catalog_parents: None,
             launches: BTreeMap::new(),
         })
     }
@@ -159,8 +177,19 @@ impl<T: Transport> Provider for Nebius<T> {
     fn search(&mut self) -> Result<Vec<Offer>> {
         let platforms =
             collect_pages(|token| self.transport.platforms(&self.config.project, token))?;
-        let quotas = collect_pages(|token| self.transport.quotas(&self.config.project, token))?;
-        catalog::offers(&self.config, platforms, quotas)
+        let (platform_parent, quota_parent) = self
+            .catalog_parents
+            .as_ref()
+            .map(|(image, tenant)| (image, tenant))
+            .unwrap_or((&self.config.project, &self.config.project));
+        let quotas = collect_pages(|token| self.transport.quotas(quota_parent, token))?;
+        catalog::offers(
+            &self.config,
+            platform_parent,
+            quota_parent,
+            platforms,
+            quotas,
+        )
     }
     fn launch(&mut self, offer: &Offer, spec: &LaunchSpec) -> Result<Instance> {
         if !self.fixture_mutations {

@@ -56,17 +56,17 @@ class StockTests(unittest.TestCase):
     def test_serial_pin_requires_exact_instance_stream_and_unique_key(self):
         vm = "computeinstance-fixture"
         prefix = f'M8S_STOCK {self.plan["owner"]} {vm} {self.image} M8S_PROVISION_HOST_KEY_V1 '
-        stream = {"stream": {"resource_id": vm}, "values": [["1", prefix + self.key]]}
+        stream = {"stream": {"sp_resource_id": vm}, "values": [["1", prefix + self.key]]}
         client = Mock()
         client.call.return_value = {"data": {"result": [stream]}}
         self.assertEqual(stock.host_key(client, self.plan, vm, smoke.LOGS), self.key)
         self.assertFalse(stock.gpu_resident(client, self.plan, vm, smoke.LOGS))
-        stream["values"].append(["2", f'M8S_GPU {self.plan["owner"]} {vm} {self.image} resident'])
+        stream["values"].append(["2", f'M8S_GPU {self.plan["owner"]} {vm} {self.image} resident {stock.BLOB} {self.image[-64:]}'])
         self.assertTrue(stock.gpu_resident(client, self.plan, vm, smoke.LOGS))
-        stream["stream"]["resource_id"] = "foreign"
+        stream["stream"]["sp_resource_id"] = "foreign"
         with self.assertRaises(ValueError):
             stock.host_key(client, self.plan, vm, smoke.LOGS)
-        stream["stream"]["resource_id"] = vm
+        stream["stream"]["sp_resource_id"] = vm
         stream["values"].append(["2", prefix + self.key[:-1] + "A"])
         with self.assertRaises(ValueError):
             stock.host_key(client, self.plan, vm, smoke.LOGS)
@@ -101,6 +101,35 @@ class StockTests(unittest.TestCase):
                       dict(self.owner, peers=self.owner["peers"]*2)]:
             with self.assertRaises(ValueError):
                 self.canary(self.answer, state)
+
+    def test_response_must_equal_hosted_name_bound_to_verified_blob(self):
+        child = Mock()
+        child.poll.return_value = None
+        name = "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M"
+        for expected in (name, "another-runtime-name"):
+            evidence = {}
+            replies = [self.owner, {"data": [{"id": stock.ALIAS}]},
+                       self.owner, dict(self.answer, model=name), self.owner]
+            with patch.object(stock, "local", side_effect=replies):
+                args = (self.target, self.worker, child, time.time()+120, evidence,
+                        hashlib.sha256(expected.encode()).hexdigest())
+                if expected == name:
+                    self.assertEqual(stock.canary(*args), stock.ALIAS)
+                    self.assertEqual(evidence["gguf_sha256"], stock.BLOB)
+                else:
+                    with self.assertRaises(ValueError):
+                        stock.canary(*args)
+
+    def test_canary_rejects_reasoning_only_and_diagnostics_omit_raw_text(self):
+        message = self.answer["choices"][0]["message"]
+        message.update(reasoning_content="private reasoning", content=None)
+        facts = stock.completion_facts(self.answer)
+        self.assertTrue(facts["reasoning_present"])
+        self.assertEqual(facts["answer_bytes"], 0)
+        self.assertNotIn("private reasoning", json.dumps(facts))
+        with self.assertRaises(ValueError):
+            self.canary(self.answer, self.owner)
+        self.assertEqual(stock.completion_facts({"model": "untrusted string"})["response_model"], "unknown")
 
     def test_archive_and_cloud_are_bound_to_config_and_content(self):
         config = json.dumps({"os": "linux", "architecture": "amd64",
