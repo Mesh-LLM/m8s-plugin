@@ -10,6 +10,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import signal
 import socket
@@ -73,9 +74,8 @@ def sync_directory(path):
         os.close(fd)
 
 
-def sshd_config(*, stock=False):
-    # Stock v0 polls status over fresh authenticated SSH connections. Only
-    # certified nodes transfer the instance credential and retire SSH on claim.
+def sshd_config(*, stock=False, nebius=False):
+    # Only stock v0 needs fresh SSH sessions for status polling.
     if stock:
         authorization = 'AuthorizedKeysFile /run/m8s-sshd/authorized_keys'
         receiver = 'token_provision.py'
@@ -112,7 +112,7 @@ MaxSessions 1
 MaxStartups 3:50:10
 LoginGraceTime 20
 LogLevel ERROR
-ForceCommand /usr/bin/python3 -I /usr/local/lib/m8s/{receiver} receive
+ForceCommand /usr/bin/python3 -I /usr/local/lib/m8s/{receiver} receive{"-nebius" if nebius else ""}
 '''
 
 
@@ -150,6 +150,8 @@ def handoff(listener, channel, credential):
     for name in ('handoff', 'authorized_keys', 'host_key', 'host_key.pub'):
         (SSHD / name).unlink()
     channel.sendall(b'\x01')
+    if credential is None:
+        return  # Native Nebius receives its bearer only through SSH stdin.
     # Only the protected agent requests the credential. An invalid SSH frame
     # closes the channel without requesting anything.
     channel.settimeout(95)
@@ -193,13 +195,18 @@ def supervise(credential):
                 close_listener(listener)
 
 
-def serve(*, stock=False):
+def serve(*, stock=False, nebius=False):
     require(os.geteuid() == 0 and sys.platform == 'linux' and os.uname().machine == 'x86_64')
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     key = public_key(os.environ.get('M8S_PROVISION_SSH_KEY', ''))
     instance = os.environ.get('CONTAINER_ID', '')
-    require(instance.isascii() and instance.isdecimal() and 0 < int(instance) < 2**64)
-    if stock:
+    if nebius:
+        require(re.fullmatch(r'computeinstance-[a-zA-Z0-9-]{1,112}', instance))
+        require('CONTAINER_API_KEY' not in os.environ)
+    else:
+        require(instance.isascii() and instance.isdecimal() and 0 < int(instance) < 2**64)
+    credential = None
+    if stock or nebius:
         os.environ.pop('CONTAINER_API_KEY', None)
     else:
         credential = os.environ.pop('CONTAINER_API_KEY', '').encode('ascii')
@@ -224,7 +231,7 @@ def serve(*, stock=False):
     host = (SSHD / 'host_key.pub').read_text().split()
     require(len(host) >= 2)
     host = public_key(' '.join(host[:2]))
-    write_new(SSHD / 'sshd_config', sshd_config(stock=stock).encode('ascii'), 0, 0)
+    write_new(SSHD / 'sshd_config', sshd_config(stock=stock, nebius=nebius).encode('ascii'), 0, 0)
     sync_directory(ROOT)
     sync_directory(SSHD)
     print('M8S_PROVISION_HOST_KEY_V1 ' + host, flush=True)
@@ -259,14 +266,15 @@ def exact(stream, size):
     return bytes(data)
 
 
-def packet(stream):
-    require(exact(stream, len(MAGIC)) == MAGIC)
+def packet(stream, nebius=False):
+    magic = b'M8S-NEBIUS-PROVISION-V1\n' if nebius else MAGIC
+    require(exact(stream, len(magic)) == magic)
     length = struct.unpack('>I', exact(stream, 4))[0]
     require(0 < length <= 8192)
     config_bytes = exact(stream, length)
     config = json.loads(config_bytes, object_pairs_hook=unique)
     require(type(config) is dict and set(config) == CONFIG_FIELDS
-            and config.get('schema') == 'm8s.vast-node/v1')
+            and config.get('schema') == ('m8s.nebius-node/v1' if nebius else 'm8s.vast-node/v1'))
     # The full schema is additionally checked by the Rust node before bootstrap.
     require(config.get('bind_address') == '0.0.0.0:40100'
             and type(config.get('port')) is int and config['port'] == 9337
@@ -279,8 +287,23 @@ def packet(stream):
     nonce = exact(stream, 32)
     node_key = exact(stream, 64)
     require(all(b in b'0123456789abcdef' for b in node_key))
-    require(stream.read(1) == b'')
+    if not nebius:
+        require(stream.read(1) == b'')
     return config, config_bytes, nonce, node_key
+
+
+def nebius_packet(stream, instance):
+    config, raw, nonce, node_key = packet(stream, nebius=True)
+    require(config['instance_id'] == config['container_id'] == instance)
+    length = struct.unpack('>I', exact(stream, 4))[0]
+    require(0 < length <= 4096)
+    target = exact(stream, length)
+    fields = json.loads(target, object_pairs_hook=unique)
+    require(type(fields) is dict and set(fields) == {'instance_id', 'project', 'owner', 'node_uid', 'tier'})
+    require(fields['instance_id'] == instance and all(
+        type(value) is str and re.fullmatch('[a-zA-Z0-9_-]{1,128}', value)
+        for value in fields.values()))
+    return raw, nonce, node_key, target
 
 
 # Linux UAPI, linux/landlock.h. The Vast images target Linux amd64.
@@ -304,13 +327,17 @@ def landlock(call, *args):
     return result
 
 
-def tcp_permissions(port_range, *, status_probe=False):
+def tcp_permissions(port_range, *, status_probe=False, nebius_native=False):
     # MeshLLM picks an ephemeral loopback port, closes it, then binds it again
     # explicitly for Skippy HTTP. Landlock matches ports, not IP addresses.
     first, last = map(int, port_range.split())
     require(16384 <= first <= last <= 65535)
     yield 0, BIND_TCP
     yield 53, CONNECT_TCP
+    if nebius_native:
+        # Only the experimental native agent verifies its VM ID via HTTP
+        # metadata. Landlock mediates ports, not destination IP addresses.
+        yield 80, CONNECT_TCP
     yield 443, CONNECT_TCP
     yield 9337, BIND_TCP | CONNECT_TCP
     yield 3131, BIND_TCP | (CONNECT_TCP if status_probe else 0)
@@ -318,7 +345,15 @@ def tcp_permissions(port_range, *, status_probe=False):
         yield port, BIND_TCP | CONNECT_TCP
 
 
-def restrict_worker(*, status_probe=False):
+def restrict_worker(*, status_probe=False, nebius_native=False, cuda_task=False):
+    require(sys.platform == 'linux' and os.uname().machine == 'x86_64')
+    _install_policy(status_probe=status_probe, nebius_native=nebius_native, cuda_task=cuda_task)
+
+
+def _install_policy(*, status_probe=False, nebius_native=False, cuda_task=False):
+    # Linux x86_64 and arm64 use the same Landlock syscall numbers. The
+    # portable isolation fixture exercises this on either native kernel.
+    require(sys.platform == 'linux' and os.uname().machine in ('x86_64', 'aarch64'))
     require(os.geteuid() == UID and os.getegid() == GID)
     require(set(os.getgroups()) <= {GID})
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
@@ -327,26 +362,56 @@ def restrict_worker(*, status_probe=False):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     PR_SET_NO_NEW_PRIVS = 38
     require(LIBC.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0)
-    require(sys.platform == 'linux' and os.uname().machine == 'x86_64')
     require(landlock(CREATE_RULESET, None, 0, 1) >= 4)
     attrs = struct.pack('=QQ', FS_MUTATIONS, BIND_TCP | CONNECT_TCP)
     rules = landlock(CREATE_RULESET, attrs, len(attrs), 0)
     try:
         # The cache, configuration and node state live in the private home.
         # Allow GPU device I/O but no device creation, and POSIX shared memory.
-        for path, rights in [(ROOT, WORK_WRITES), ('/dev', WRITE_FILE),
-                             ('/dev/shm', WORK_WRITES)]:
+        paths = [(ROOT, WORK_WRITES), ('/dev', WRITE_FILE), ('/dev/shm', WORK_WRITES)]
+        if cuda_task:
+            # CUDA names helper threads via /proc/self/task/<tid>/comm. Bind
+            # to this exact process before exec, never to /proc or its parent.
+            paths.append(('/proc/self/task', WRITE_FILE | TRUNCATE))
+        for path, rights in paths:
             fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 landlock(ADD_RULE, rules, RULE_PATH_BENEATH, struct.pack('=Qi', rights, fd), 0)
             finally:
                 os.close(fd)
         port_range = Path('/proc/sys/net/ipv4/ip_local_port_range').read_text()
-        for port, rights in tcp_permissions(port_range, status_probe=status_probe):
+        for port, rights in tcp_permissions(port_range, status_probe=status_probe, nebius_native=nebius_native):
             landlock(ADD_RULE, rules, RULE_NET_PORT, struct.pack('=QQ', rights, port), 0)
         landlock(RESTRICT_SELF, rules, 0)
     finally:
         os.close(rules)
+
+
+def receive_nebius():
+    require(os.geteuid() == UID and os.environ.get('SSH_ORIGINAL_COMMAND') == 'provision-v1')
+    # Bound incomplete framing without putting any secret bytes in argv/logs.
+    signal.alarm(90)
+    # The privileged broker stops only its own sshd master. Keep the
+    # original SSH input intact for the exact frame and agent bearer.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        channel.connect(str(SSHD / 'handoff'))
+        require(channel.recv(1) == b'\x01')
+    write_new(ROOT / 'provision-consumed', b'consumed\n')
+    sync_directory(ROOT)
+    instance = (ROOT / 'instance-id').read_text()
+    # Read the exact prefix without buffering. After exec, only the Rust
+    # agent reads the remaining short-lived bearer directly from fd 0.
+    raw, nonce, node_key, target = nebius_packet(sys.stdin.buffer.raw, instance)
+    write_new(ROOT / 'target.json', target)
+    write_new(ROOT / 'config.json', raw)
+    write_new(ROOT / 'nonce', nonce)
+    write_new(ROOT / 'node-key', node_key)
+    sync_directory(ROOT)
+    signal.alarm(0)
+    restrict_worker(nebius_native=True)
+    os.execve('/usr/local/bin/m8s-agent', ['m8s-agent', '--nebius-node',
+              str(ROOT / 'config.json'), str(ROOT / 'nonce'), str(ROOT / 'node-key'),
+              str(ROOT / 'target.json')], {'PATH': '/usr/bin:/bin', 'CONTAINER_ID': instance})
 
 
 def receive():
@@ -380,8 +445,9 @@ def receive():
 
 if __name__ == '__main__':
     try:
-        require(len(sys.argv) == 2 and sys.argv[1] in ('serve', 'authorize', 'receive', 'reap'))
-        {'serve': serve, 'authorize': authorize, 'receive': receive, 'reap': reap}[sys.argv[1]]()
+        require(len(sys.argv) == 2 and sys.argv[1] in ('serve', 'authorize', 'receive', 'reap', 'serve-nebius', 'receive-nebius'))
+        {'serve-nebius': lambda: serve(nebius=True), 'receive-nebius': receive_nebius,
+         'serve': serve, 'authorize': authorize, 'receive': receive, 'reap': reap}[sys.argv[1]]()
     except Exception:
         print('Vast provisioning refused; owner cleanup required', file=sys.stderr)
         sys.exit(1)

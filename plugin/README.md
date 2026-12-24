@@ -66,3 +66,39 @@ Actual stock-main host registration and an MCP status call passed; see
 [the validation checkpoint](../docs/V0_VALIDATION.md). The shared operation adapter
 subsequently passed real app booking, canary, two chat turns and independently
 confirmed cleanup; see [acceptance scope](../docs/V0_ACCEPTANCE.md).
+
+## Nebius GPU qualification
+
+Set `M8S_CLI` to a controller built with `prototype-nebius`. An explicit
+private `M8S_V0_PLAN` with schema `m8s.nebius-qualification/v1` selects the
+one-shot controller. This workflow performs a single canary and tears down
+automatically. It cannot hold a worker open for interactive chat. Status
+keeps `ready` false and projects `inference_verified` only after matching
+the quote, owner, exact VM, mesh, image, GPU evidence and confirmed cleanup.
+
+Use a new 0700 control directory and a nonexistent attempt directory in the
+established private run root. Supply the following plan fields in private
+0600 JSON. Never put key bytes or invitation values in the plan.
+
+- Set `model` to `qwen3.8-27b`, `profile` to `b300`, `rtx6000` or `rtx6000-uk`, and
+  `control_directory`, `directory`, `token_target` to their absolute paths.
+- Supply `credential_file` (the owner PEM path), `service_account`, `key_id`,
+  `project`, `tenant`, `image` (boot image ID), `subnet`, `worker_image` and
+  optionally `worker_archive` as described in the
+  [Nebius runbook](../tools/nebius-smoke/README.md#stock-mesh-qualification).
+- Set `authorization` to a fresh claim ID and `budget_micro_usd` and
+  `additional_micro_usd` to the explicitly authorized per-attempt ceiling
+  and additional reserve. Account for all outstanding claims before choosing
+  these numbers. The plugin enforces a 6,000,000 micro-USD per-attempt ceiling.
+
+Use the existing operations. The numeric offer handles are 1 for B300,
+2 for US RTX PRO 6000 and 3 for UK RTX PRO 6000. Set `machine_id` to 0 because Nebius assigns the VM at
+creation. These handles never represent Nebius resource IDs. A preflight
+does not reserve hardware. `launch` acknowledges controller dispatch only.
+`remove` writes a cancellation request. If creation is still uncertain the
+independent reaper retains responsibility until it can establish absence.
+Once launch intent exists, repeating `remove` can restart a lost reaper.
+Only the process holding the attempt lock can reconcile the retained journal.
+The controller writes diagnostics to the private 0600 `operator.log` in the
+control directory. Status never returns its contents. Keep the private
+operation files for recovery even on failure.

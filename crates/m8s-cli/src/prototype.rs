@@ -194,6 +194,13 @@ fn execute(_: &Options) -> Result<Vec<u8>, &'static str> {
     Err("prototype-request-platform-unavailable")
 }
 pub(super) fn run(args: &[String]) -> Result<(), &'static str> {
+    if args.first().is_some_and(|s| s == "nebius") {
+        #[cfg(all(unix, feature = "prototype-nebius"))]
+        return m8s_provider::nebius::runner::run(&args[1..])
+            .map_err(|_| "nebius-operation-unconfirmed");
+        #[cfg(not(all(unix, feature = "prototype-nebius")))]
+        return Err("nebius-requires-prototype-nebius-on-unix");
+    }
     if args == ["launch", "--help"] {
         return std::io::stdout().write_all(b"m8s prototype launch --plan ABSOLUTE_JSON
 Requires prototype-vast. One durable paid attempt, fresh account/price checks, pinned SSH and iroh TLS, owner-routed inference, then provider-confirmed removal. See crates/m8s-cli/README.md for the plan and retained accounting evidence.

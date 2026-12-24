@@ -26,6 +26,26 @@ class Provision(unittest.TestCase):
         raw = json.dumps(config or self.config()).encode()
         return P.MAGIC + struct.pack('>I', len(raw)) + raw + bytes([7])*32 + b'a'*64
 
+    def test_nebius_frame_is_separate_and_bound_to_vm(self):
+        instance = 'computeinstance-abc'
+        config = dict(self.config(), schema='m8s.nebius-node/v1', instance_id=instance, container_id=instance)
+        prefix = b'M8S-NEBIUS-PROVISION-V1\n' + self.frame(config)[len(P.MAGIC):]
+        target = dict(instance_id=instance, project='project-a', owner='owner', node_uid='node', tier='gpu')
+        def frame(fields):
+            data = json.dumps(fields).encode()
+            return prefix + struct.pack('>I', len(data)) + data + b'synthetic.token'
+        stream = io.BytesIO(frame(target))
+        self.assertEqual(json.loads(P.nebius_packet(stream, instance)[3]), target)
+        self.assertEqual(stream.read(), b'synthetic.token')
+        for bad in [self.frame(), prefix, frame(dict(target, instance_id='computeinstance-other')),
+                    frame(dict(target, extra='secret')), frame(dict(target, owner='../x'))]:
+            with self.assertRaises(ValueError):
+                P.nebius_packet(io.BytesIO(bad), instance)
+        with self.assertRaises(ValueError):
+            P.nebius_packet(io.BytesIO(frame(target)), 'computeinstance-other')
+        with self.assertRaises(ValueError):
+            P.packet(io.BytesIO(frame(target)))
+
     def test_public_key_is_exact_ed25519_wire_key_without_options(self):
         key = 'ssh-ed25519 ' + base64.b64encode(
             b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20' + bytes([9])*32).decode()
@@ -131,6 +151,45 @@ class Provision(unittest.TestCase):
                 self.assertEqual(channel.sendall.call_args_list, expected)
                 self.assertEqual(list(P.SSHD.iterdir()), [marker] if consumed else [])
 
+    @mock.patch.object(P.socket, 'SO_PEERCRED', 17, create=True)
+    def test_native_nebius_retirement_has_no_credential_exchange(self):
+        native = P.sshd_config(nebius=True)
+        self.assertIn('AuthorizedKeysFile none', native)
+        self.assertIn('vast_provision.py receive-nebius', native)
+        stock = P.sshd_config(stock=True, nebius=True)
+        self.assertIn('AuthorizedKeysFile /run/m8s-sshd/authorized_keys', stock)
+        self.assertIn('token_provision.py receive-nebius', stock)
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(P, 'SSHD', Path(root)):
+            for name in ('handoff', 'authorized_keys', 'host_key', 'host_key.pub'):
+                (P.SSHD / name).touch()
+            listener = mock.Mock()
+            listener.poll.return_value = None
+            listener.wait.return_value = 0
+            channel = mock.Mock()
+            channel.getsockopt.return_value = struct.pack('3i', 123, P.UID, P.GID)
+            def acknowledged(value):
+                listener.wait.assert_called_once_with(timeout=5)
+                self.assertEqual(list(P.SSHD.iterdir()), [])
+                self.assertEqual(value, b'\x01')
+            channel.sendall.side_effect = acknowledged
+            P.handoff(listener, channel, None)
+            channel.sendall.assert_called_once()
+            channel.recv.assert_not_called()
+
+    @mock.patch.object(P.socket, 'socket')
+    def test_native_nebius_never_reads_frame_before_retirement(self, sock):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(P, 'ROOT', Path(root)), \
+                mock.patch.object(P.os, 'geteuid', return_value=P.UID), \
+                mock.patch.dict(P.os.environ, SSH_ORIGINAL_COMMAND='provision-v1'), \
+                mock.patch.object(P.signal, 'alarm'), mock.patch.object(P, 'nebius_packet') as packet:
+            channel = sock.return_value.__enter__.return_value
+            channel.recv.return_value = b''
+            with self.assertRaises(ValueError):
+                P.receive_nebius()
+            channel.connect.assert_called_once_with(str(P.SSHD / 'handoff'))
+            packet.assert_not_called()
+            self.assertFalse((P.ROOT / 'provision-consumed').exists())
+
     def test_tcp_policy_preserves_dynamic_inference_without_ssh_or_plain_http(self):
         ports = dict(P.tcp_permissions('32768 60999'))
         for port in (22, 80, 2222, 2375, 8080, 8888, 32767, 61000):
@@ -142,6 +201,10 @@ class Provision(unittest.TestCase):
         self.assertEqual(ports[0], P.BIND_TCP)
         self.assertEqual(ports[3131], P.BIND_TCP)
         stock = dict(P.tcp_permissions('32768 60999', status_probe=True))
+        native = dict(P.tcp_permissions('32768 60999', nebius_native=True))
+        self.assertNotIn(80, ports)
+        self.assertNotIn(80, stock)
+        self.assertEqual(native, {**ports, 80: P.CONNECT_TCP})
         self.assertEqual(stock, {**ports, 3131: P.BIND_TCP | P.CONNECT_TCP})
         for bad in ('', '1 65535', '33000 32999', '32768 65536', 'x y'):
             with self.assertRaises(ValueError):
