@@ -247,6 +247,15 @@ for attempt in {{1..60}}; do
   sleep 1
 done
 [[ -n "$host" ]]
+# Verify kernel and container support as the unprivileged worker before
+# publishing a pin that allows the owner to send an invitation. The actual
+# receiver installs the same restrictions in its own process before use.
+docker exec -i --user 65532:65532 m8s /usr/bin/python3 -I - <<'POLICY'
+import sys
+sys.path.insert(0, '/usr/local/lib/m8s')
+import vast_provision
+vast_provision.restrict_worker(status_probe=True)
+POLICY
 echo "M8S_STOCK {owner} $vm {image} $host" >/dev/ttyS0
 # Require substantial GPU residency by a process in this exact container.
 while docker inspect -f '{{{{.State.Running}}}}' m8s | grep -qx true; do

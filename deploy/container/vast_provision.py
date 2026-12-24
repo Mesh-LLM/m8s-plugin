@@ -325,13 +325,17 @@ def landlock(call, *args):
     return result
 
 
-def tcp_permissions(port_range, *, status_probe=False):
+def tcp_permissions(port_range, *, status_probe=False, nebius_native=False):
     # MeshLLM picks an ephemeral loopback port, closes it, then binds it again
     # explicitly for Skippy HTTP. Landlock matches ports, not IP addresses.
     first, last = map(int, port_range.split())
     require(16384 <= first <= last <= 65535)
     yield 0, BIND_TCP
     yield 53, CONNECT_TCP
+    if nebius_native:
+        # Only the experimental native agent verifies its VM ID via HTTP
+        # metadata. Landlock mediates ports, not destination IP addresses.
+        yield 80, CONNECT_TCP
     yield 443, CONNECT_TCP
     yield 9337, BIND_TCP | CONNECT_TCP
     yield 3131, BIND_TCP | (CONNECT_TCP if status_probe else 0)
@@ -339,7 +343,7 @@ def tcp_permissions(port_range, *, status_probe=False):
         yield port, BIND_TCP | CONNECT_TCP
 
 
-def restrict_worker(*, status_probe=False):
+def restrict_worker(*, status_probe=False, nebius_native=False):
     require(os.geteuid() == UID and os.getegid() == GID)
     require(set(os.getgroups()) <= {GID})
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
@@ -363,7 +367,7 @@ def restrict_worker(*, status_probe=False):
             finally:
                 os.close(fd)
         port_range = Path('/proc/sys/net/ipv4/ip_local_port_range').read_text()
-        for port, rights in tcp_permissions(port_range, status_probe=status_probe):
+        for port, rights in tcp_permissions(port_range, status_probe=status_probe, nebius_native=nebius_native):
             landlock(ADD_RULE, rules, RULE_NET_PORT, struct.pack('=QQ', rights, port), 0)
         landlock(RESTRICT_SELF, rules, 0)
     finally:
@@ -386,7 +390,7 @@ def receive_nebius():
     write_new(ROOT / 'node-key', node_key)
     sync_directory(ROOT)
     signal.alarm(0)
-    restrict_worker()
+    restrict_worker(nebius_native=True)
     os.execve('/usr/local/bin/m8s-agent', ['m8s-agent', '--nebius-node',
               str(ROOT / 'config.json'), str(ROOT / 'nonce'), str(ROOT / 'node-key'),
               str(ROOT / 'target.json')], {'PATH': '/usr/bin:/bin', 'CONTAINER_ID': instance})

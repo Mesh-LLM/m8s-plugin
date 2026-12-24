@@ -336,6 +336,13 @@ pub(super) fn run_nebius() -> Result<()> {
         announce(m8s_provider::vast::provision_protocol::PROVIDER)?;
         Ok(driver)
     })
+    .map_err(|error| {
+        if error == REFUSED {
+            "secure Nebius node refused; owner cleanup remains required"
+        } else {
+            error
+        }
+    })
 }
 
 fn run_node<I: serde::de::DeserializeOwned + ToString>(

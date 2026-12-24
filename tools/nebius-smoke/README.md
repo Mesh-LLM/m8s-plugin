@@ -97,9 +97,10 @@ References: [image compatibility](https://docs.nebius.com/compute/storage/boot-d
 
 ## Stock Mesh qualification
 
-This is an experimental operator command. No stock Nebius GPU inference or
-live cleanup is established by the local checks. The normal plugin and daemon
-retain their existing provider gates.
+This is an experimental operator command. See the [live qualification
+record](../../docs/NEBIUS_QUALIFICATION.md) for the tested image and
+outstanding gates. The plugin selects this path only with an explicit
+Nebius plan. The normal daemon keeps its launch gate closed.
 
 The [stock recipe](../../deploy/container/Dockerfile.nebius-stock) consumes the
 [official Mesh v0.80.0 release](https://github.com/mesh-llm/mesh-llm/releases/tag/v0.80.0),
@@ -176,8 +177,8 @@ requests destruction immediately after the canary or on failure, then
 requires all three inventories empty. Retire the disposable owner mesh
 after use. Deleting a local token file does not revoke an invite.
 
-Local checks covered the isolated worker refusal, cancellation and deadline
-paths, private passive target validation, and an SSH transfer with synthetic
-bytes and simulated Docker loading. Provider serial labels, actual image
-loading, network reachability, model download, GPU execution and cloud
-cleanup remain live gates. The historical standalone smoke cannot satisfy them.
+Use a native Linux amd64 host with Landlock ABI 4 or later. Before publishing
+the SSH pin, the guest exercises the worker policy under UID and GID 65532.
+The supervisor applies it again to the actual worker. Unsupported kernels
+or container profiles fail closed. Run the isolated refusal, cancellation
+and deadline checks against the exact image intended for launch.

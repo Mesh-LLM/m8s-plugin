@@ -73,7 +73,9 @@ terminated by EOF and read directly by the agent. It must never be put in
 cloud-init, files, environment variables, arguments, or logs.
 
 The agent compares the VM ID with [guest metadata](https://docs.nebius.com/compute/virtual-machines/instance-metadata)
-before reading the token. It requires a matching running VM from the HTTPS API
+before reading the token. Only this experimental receiver adds TCP connect
+permission on port 80 for metadata. Landlock cannot scope that rule to an IP.
+The stock path and Vast workers do not use this exception. The agent requires a matching running VM from the HTTPS API
 before starting authenticated bootstrap and rechecks ownership before deletion.
 It never interprets a delete acknowledgement, an inaccessible VM or an expired
 token as proof of removal. The independent owner verifies all resources.

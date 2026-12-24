@@ -78,6 +78,8 @@ class StockTests(unittest.TestCase):
             cloud = stock.cloud(dict(self.plan, private_key="private.pem", key_id="sensitive"), self.root)
         script = json.loads(cloud.split("\n", 1)[1])["write_files"][0]["content"]
         subprocess.run(["/bin/bash", "-n"], input=script.encode(), check=True)
+        self.assertLess(script.index("--user 65532:65532"), script.index("restrict_worker("))
+        self.assertLess(script.index("restrict_worker("), script.index("echo \"M8S_STOCK"))
         for forbidden in ["private.pem", "sensitive", "CONTAINER_API_KEY", "join_file", "access_token"]:
             self.assertNotIn(forbidden, cloud)
         for required in [self.image, self.key, "serve-nebius", "40100/udp", "2222:2222", "poweroff"]:

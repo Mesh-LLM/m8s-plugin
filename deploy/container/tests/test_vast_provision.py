@@ -162,6 +162,10 @@ class Provision(unittest.TestCase):
         self.assertEqual(ports[0], P.BIND_TCP)
         self.assertEqual(ports[3131], P.BIND_TCP)
         stock = dict(P.tcp_permissions('32768 60999', status_probe=True))
+        native = dict(P.tcp_permissions('32768 60999', nebius_native=True))
+        self.assertNotIn(80, ports)
+        self.assertNotIn(80, stock)
+        self.assertEqual(native, {**ports, 80: P.CONNECT_TCP})
         self.assertEqual(stock, {**ports, 3131: P.BIND_TCP | P.CONNECT_TCP})
         for bad in ('', '1 65535', '33000 32999', '32768 65536', 'x y'):
             with self.assertRaises(ValueError):
