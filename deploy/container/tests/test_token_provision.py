@@ -12,6 +12,11 @@ sys.path.insert(0, str(ROOT))
 import token_provision as target
 
 class TokenProvisionTests(unittest.TestCase):
+    def setUp(self):
+        restriction = patch.object(target.common, 'restrict_worker')
+        self.restrict_worker = restriction.start()
+        self.addCleanup(restriction.stop)
+
     def config(self):
         return {'schema':'m8s.token-join/v0','instance_id':123,'image_sha256':'a'*64,
                 'model':target.common.QWEN38_MODEL_REF,'mesh_id':'b'*16,'lifetime_seconds':60}
@@ -72,6 +77,8 @@ class TokenProvisionTests(unittest.TestCase):
                      patch.object(target.time,'sleep'), \
                      patch.object(target.os,'killpg') as kill:
                     with self.assertRaises(target.WorkerStopped if interrupted else ValueError):target.receive()
+                self.restrict_worker.assert_called_with(status_probe=True)
+                self.assertEqual(spawn.call_args.kwargs['env']['TMPDIR'], str(root))
                 self.assertEqual(spawn.call_args.kwargs['env']['MESH_HF_RETRY_MAX_ATTEMPTS'],'0')
                 self.assertEqual(spawn.call_args.kwargs['env']['HF_XET_CLIENT_RETRY_MAX_ATTEMPTS'],'0')
                 self.assertEqual(spawn.call_args.kwargs['env']['MESH_LLM_NO_DEFAULT_PLUGINS'],'1')
