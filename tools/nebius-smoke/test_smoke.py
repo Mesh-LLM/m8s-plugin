@@ -144,6 +144,15 @@ class SafetyTests(unittest.TestCase):
         journal = json.loads((self.directory / "cleanup-journal.json").read_text())
         self.assertEqual(journal["instances"], ["instance-owned"])
 
+    def test_cleanup_closes_interrupted_preparation_without_post(self):
+        path = self.directory / "launch-intent.json"
+        smoke.write(path, {"owner": self.plan["owner"], "prepared": True})
+        client = Fake()
+        self.assertTrue(smoke.cleanup(client, self.plan, self.directory))
+        self.assertTrue(json.loads(path.read_text())["not_submitted"])
+        self.assertTrue((self.directory / "submission-closed.json").exists())
+        self.assertFalse(client.calls)
+
     def test_empty_inventory_cannot_resolve_unknown_create(self):
         smoke.write(self.directory / "launch-intent.json", {})
         self.assertFalse(smoke.cleanup(Fake(), self.plan, self.directory))

@@ -218,6 +218,18 @@ class Lifecycle(unittest.TestCase):
             self.execute()
         self.assertFalse(self.submit)
 
+    def test_cleanup_closes_submission_before_launcher_can_commit(self):
+        arm = self.arm
+        def close_first(*args, **kwargs):
+            child = arm(*args, **kwargs)
+            self.assertTrue(smoke.close_submission(self.plan, self.run))
+            return child
+        with patch.object(self, "arm", close_first):
+            with self.assertRaisesRegex(smoke.Refused, "submission already closed"):
+                self.execute()
+        self.assertFalse(self.submit)
+        self.assertFalse((self.run / "launch-intent.json").exists())
+
     def test_final_guard_records_definite_non_submission(self):
         original = smoke.write
         def cancel_after_intent(path, value):

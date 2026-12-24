@@ -71,7 +71,10 @@ confirmation even without a matching label. Only the provider can establish
 its absence. The reaper never deletes an IP based on that difference alone.
 
 A submitted CREATE needs a terminal operation and confirmed absence before
-the reaper writes `cleanup-evidence.json`. If the last local guard refuses
+the reaper writes `cleanup-evidence.json`. The reaper can close an interrupted
+`prepared` intent under the same lock the launcher uses to commit submission.
+After that commit a crash immediately before POST is indistinguishable from a
+lost response and retains liability. If the last local guard refuses
 before the POST, the launcher records `not_submitted` in the intent. A lost
 response stays uncertain even when inventory is empty. Never resubmit it.
 

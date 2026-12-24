@@ -63,6 +63,12 @@ fn read_url(resource: Resource, project: &str, token: &str) -> Result<reqwest::U
     if !component(project) || token.len() > 4096 {
         return Err(Error::Invalid);
     }
+    // Aggregated VM rows can include large cloud-init fields before redaction.
+    let page_size = if matches!(resource, Resource::Instances) {
+        "16"
+    } else {
+        "1000"
+    };
     let path = match resource {
         Resource::Instances => "/compute/v1/instances/list-aggregated",
         Resource::Platforms => "/compute/v1/platforms",
@@ -72,7 +78,7 @@ fn read_url(resource: Resource, project: &str, token: &str) -> Result<reqwest::U
     url.set_path(path);
     url.query_pairs_mut()
         .append_pair("parentId", project)
-        .append_pair("pageSize", "1000")
+        .append_pair("pageSize", page_size)
         .append_pair("pageToken", token);
     Ok(url)
 }
@@ -116,6 +122,14 @@ mod tests {
             let pairs = url.query_pairs().collect::<Vec<_>>();
             assert_eq!(pairs.len(), 3);
             assert_eq!(pairs[0].1, "project-fixture");
+            assert_eq!(
+                pairs[1].1,
+                if path.ends_with("list-aggregated") {
+                    "16"
+                } else {
+                    "1000"
+                }
+            );
             assert_eq!(pairs[2].1, "a&parentId=foreign#/");
         }
     }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """One explicit Nebius GPU smoke attempt. No ambient credentials or create retries."""
+from contextlib import contextmanager
 import argparse
 import base64
 import fcntl
@@ -176,6 +177,33 @@ def create_failed(operation):
     return "status" in operation and operation["status"].get("code", 0) != 0
 
 
+@contextmanager
+def submission_lock(directory):
+    # Serialize only local transitions. Never hold this across provider I/O.
+    with os.fdopen(os.open(directory / ".submission.lock",
+                           os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def close_submission(plan, directory):
+    with submission_lock(directory):
+        intent = directory / "launch-intent.json"
+        closed = directory / "submission-closed.json"
+        if not closed.exists():
+            write(closed, {"owner": plan["owner"]})
+        if not intent.exists():
+            return True
+        record = json.loads(intent.read_text())
+        if record.get("prepared") is not True and record.get("not_submitted") is not True:
+            return False  # Includes legacy intents and lost responses.
+        if record.get("owner") != plan["owner"] or (directory / "operation.json").exists():
+            raise Refused("contradictory non-submission record")
+        if record.pop("prepared", False):
+            write(intent, dict(record, not_submitted=True))
+        return True
+
+
 def cleanup(client, plan, directory):
     """Only the reaper deletes. Acknowledgement never counts as absence."""
     known = {"instances": set(), "disks": set(), "allocations": set()}
@@ -183,14 +211,7 @@ def cleanup(client, plan, directory):
     if journal.exists():
         previous = json.loads(journal.read_text())
         known = {k: set(previous[k]) for k in known}
-    intent = directory / "launch-intent.json"
-    settled = not intent.exists()
-    if not settled:
-        record = json.loads(intent.read_text())
-        if record.get("not_submitted") is True:
-            if record.get("owner") != plan["owner"] or (directory / "operation.json").exists():
-                raise Refused("contradictory non-submission record")
-            settled = True
+    settled = close_submission(plan, directory)
     operation_file = directory / "operation.json"
     if operation_file.exists():
         operation = json.loads(operation_file.read_text())
@@ -613,13 +634,16 @@ def attempt(args, directory, plan, client, baseline, reserve):
         # Durable intent before the only create submission. No retry, including HTTP errors.
         intent = {"owner": plan["owner"], "submitted_at": int(time.time()),
                   "request_sha256": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()}
-        write(directory / "launch-intent.json", intent)
-        if (cancelled(plan) or child.poll() is not None or time.time() + 300 >= plan["deadline"]
-                or (directory / "cleanup-evidence.json").exists()):
-            # The durable negative is only written on a path from which
-            # POST is unreachable. A lost response must stay uncertain.
-            write(directory / "launch-intent.json", dict(intent, not_submitted=True))
-            raise Refused("lost cleanup custody before submission")
+        with submission_lock(directory):
+            if (directory / "submission-closed.json").exists():
+                raise Refused("submission already closed")
+            write(directory / "launch-intent.json", dict(intent, prepared=True))
+            if (cancelled(plan) or child.poll() is not None or time.time() + 300 >= plan["deadline"]
+                    or (directory / "cleanup-evidence.json").exists()):
+                write(directory / "launch-intent.json", dict(intent, not_submitted=True))
+                raise Refused("lost cleanup custody before submission")
+            # Beyond this durable boundary the request may reach Nebius.
+            write(directory / "launch-intent.json", intent)
         op = client.call("/compute/v1/instances", "POST", body)
         write(directory / "operation.json", {k: op[k] for k in ["id", "resourceId", "status"] if k in op})
         if create_failed(op):

@@ -134,7 +134,7 @@ pub(super) async fn execute(c: &Config, request: Request) -> Result<Value> {
                 && !directory.join("cleanup-evidence.json").try_exists()?
             {
                 let record = read(&intent)?;
-                let _recovery = std::process::Command::new(&c.cli)
+                let mut child = tokio::process::Command::new(&c.cli)
                     .args(["prototype", "nebius", "recover", "--directory"])
                     .arg(directory)
                     .arg("--control-directory")
@@ -145,6 +145,9 @@ pub(super) async fn execute(c: &Config, request: Request) -> Result<Value> {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .spawn()?;
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
             }
             json!({"removal_requested":true,"removed":false})
         }
@@ -250,12 +253,15 @@ pub(super) async fn execute(c: &Config, request: Request) -> Result<Value> {
                         &json!({"quote_id":quote_id,"target_node":target["node_id"],"target_mesh":target["mesh_id"],"created_at":now()}),
                     )?;
                     fs::File::open(&c.root)?.sync_all()?;
-                    let _child = std::process::Command::new(&c.cli)
+                    let mut child = tokio::process::Command::new(&c.cli)
                         .args(command)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(log)
                         .spawn()?;
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                    });
                     json!({"accepted":true,"ready":false})
                 }
                 _ => unreachable!(),
