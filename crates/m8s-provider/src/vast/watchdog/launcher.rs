@@ -144,7 +144,7 @@ impl ArmedCleanup {
     #[cfg(feature = "vast-launch-https")]
     pub fn observe_owned(
         &mut self,
-    ) -> crate::Result<Option<crate::vast::readonly::access::NodeAccess>> {
+    ) -> crate::Result<Option<crate::vast::readonly::access::NodeObservation>> {
         if !self.live().map_err(|_| crate::Error::Unavailable)? {
             return Err(crate::Error::Unavailable);
         }
@@ -182,10 +182,10 @@ impl ArmedCleanup {
     #[cfg(feature = "vast-launch-https")]
     pub fn confirm_owned_absent(
         &self,
-        access: &crate::vast::readonly::access::NodeAccess,
+        owned: &crate::vast::readonly::access::OwnedNode,
         creator_account_id: std::num::NonZeroU64,
     ) -> crate::Result<Option<OwnedResourceAbsence>> {
-        if !access.matches(&self.intent) {
+        if !owned.matches(&self.intent) {
             return Err(crate::Error::Unavailable);
         }
         // Check the original account before interpreting exact-ID visibility.
@@ -194,7 +194,7 @@ impl ArmedCleanup {
             Ok(SecretValue::new(self.secret.expose().to_vec()))
         })?
         .authenticate_account(creator_account_id)?;
-        let receipt = ScopedDestroyHttps::new(access.instance_id(), || {
+        let receipt = ScopedDestroyHttps::new(owned.instance_id(), || {
             Ok(SecretValue::new(self.secret.expose().to_vec()))
         })?
         .confirm_absent()?;

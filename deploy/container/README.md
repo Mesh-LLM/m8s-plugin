@@ -11,8 +11,10 @@ explains the earlier certified private-fork demonstrations. They are not v0 proo
 
 The launcher checks the running instance's port map before provisioning and
 again after pinning the SSH host key. Only TCP 2222 and UDP 40100 are allowed.
-An extra mapping, even a null entry, triggers refusal and a cleanup request.
-Keep the reservation until the provider confirms absence.
+The launcher records the owned instance ID before checking network admission.
+An extra mapping, even a null entry, blocks provisioning. Cleanup uses the
+recorded ID and finalizes removal only after the provider confirms absence.
+Unknown final billing retains its reservation.
 
 Both images require Linux amd64, Landlock ABI 4 or later, access to the
 Landlock system calls and an ephemeral port range starting at 16384 or higher.

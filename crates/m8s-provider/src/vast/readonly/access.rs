@@ -6,28 +6,67 @@ use std::{
     num::NonZeroU64,
 };
 
-pub struct NodeAccess {
+/// Exact identity survives network policy refusal. Only the admitted variant
+/// carries addresses or can be used for host-key lookup and provisioning.
+pub enum NodeObservation {
+    Admitted(NodeAccess),
+    Refused(OwnedNode),
+}
+
+impl NodeObservation {
+    pub fn owned(&self) -> &OwnedNode {
+        match self {
+            Self::Admitted(access) => &access.owned,
+            Self::Refused(owned) => owned,
+        }
+    }
+
+    pub fn access(&self) -> Result<&NodeAccess> {
+        match self {
+            Self::Admitted(access) => Ok(access),
+            Self::Refused(_) => Err(Error::Invalid),
+        }
+    }
+}
+
+pub struct OwnedNode {
     instance: NonZeroU64,
     label: String,
     image: String,
     observed_at: i64,
-    ssh: SocketAddr,
-    control: SocketAddr,
 }
-impl NodeAccess {
+impl OwnedNode {
     pub fn matches(&self, intent: &RecoveryIntent) -> bool {
         self.label == intent.label() && self.image == intent.image()
     }
     pub fn observed_at(&self) -> i64 {
         self.observed_at
     }
+    pub fn instance_id(&self) -> NonZeroU64 {
+        self.instance
+    }
+}
+
+pub struct NodeAccess {
+    owned: OwnedNode,
+    ssh: SocketAddr,
+    control: SocketAddr,
+}
+impl NodeAccess {
+    pub fn observed_at(&self) -> i64 {
+        self.owned.observed_at()
+    }
+    pub fn matches(&self, intent: &RecoveryIntent) -> bool {
+        self.owned.matches(intent)
+    }
     pub fn matches_image_sha256(&self, digest: &str) -> bool {
-        self.image
+        self.owned
+            .image
             .rsplit_once("@sha256:")
             .is_some_and(|(_, hash)| hash == digest)
     }
     pub fn instance_id(&self) -> NonZeroU64 {
-        self.instance
+        self.owned.instance_id()
     }
     pub fn ssh_address(&self) -> SocketAddr {
         self.ssh
@@ -50,7 +89,7 @@ impl<S: FnMut() -> Result<SecretValue>> OwnedAccessHttps<S> {
             intent,
         })
     }
-    pub fn observe(&mut self) -> Result<Option<NodeAccess>> {
+    pub fn observe(&mut self) -> Result<Option<NodeObservation>> {
         let value = super::destroy::exchange_scoped(
             &mut self.transport.backend,
             &mut self.transport.supplier,
@@ -125,7 +164,7 @@ fn project_at(
     instance: NonZeroU64,
     intent: &RecoveryIntent,
     observed_at: i64,
-) -> Result<Option<NodeAccess>> {
+) -> Result<Option<NodeObservation>> {
     let row = value
         .get("instances")
         .and_then(Value::as_object)
@@ -141,6 +180,12 @@ fn project_at(
         Some("running") => (),
         _ => return Err(Error::Unavailable),
     }
+    let owned = OwnedNode {
+        instance,
+        label: intent.label().into(),
+        image: intent.image().into(),
+        observed_at,
+    };
     // Admit only the requested provisioning and control bindings. Unexpected
     // entries (including malformed or null ones) are a policy refusal, not a
     // transient missing mapping to retry until the rental deadline.
@@ -152,7 +197,7 @@ fn project_at(
         .keys()
         .any(|name| !matches!(name.as_str(), "2222/tcp" | "40100/udp"))
     {
-        return Err(Error::Invalid);
+        return Ok(Some(NodeObservation::Refused(owned)));
     }
     let ip: Ipv4Addr = row
         .get("public_ipaddr")
@@ -165,14 +210,11 @@ fn project_at(
     }
     let ssh = SocketAddr::V4(SocketAddrV4::new(ip, mapped_port(ports, "2222/tcp")?));
     let control = SocketAddr::V4(SocketAddrV4::new(ip, mapped_port(ports, "40100/udp")?));
-    Ok(Some(NodeAccess {
-        instance,
-        label: intent.label().into(),
-        image: intent.image().into(),
-        observed_at,
+    Ok(Some(NodeObservation::Admitted(NodeAccess {
+        owned,
         ssh,
         control,
-    }))
+    })))
 }
 
 #[cfg(test)]
@@ -182,7 +224,7 @@ mod tests {
         value: &Value,
         instance: NonZeroU64,
         intent: &RecoveryIntent,
-    ) -> Result<Option<NodeAccess>> {
+    ) -> Result<Option<NodeObservation>> {
         project_at(value, instance, intent, 100)
     }
     fn intent() -> RecoveryIntent {
@@ -203,13 +245,14 @@ mod tests {
     #[test]
     fn exact_public_access_is_not_a_readiness_grant() {
         // Pure projection only: this documentation fixture makes no connection.
-        let access = project(&row(), NonZeroU64::new(42).unwrap(), &intent())
+        let observation = project(&row(), NonZeroU64::new(42).unwrap(), &intent())
             .unwrap()
             .unwrap();
+        let access = observation.access().unwrap();
         assert_eq!(access.ssh_address().port(), 12000);
         assert_eq!(access.control_address().port(), 13000);
         assert!(access.matches(&intent()));
-        assert_eq!(access.observed_at(), 100);
+        assert_eq!(observation.owned().observed_at(), 100);
         let other = RecoveryIntent::new("other-owner", "synthetic-node", "smoke", intent().image())
             .unwrap();
         assert!(!access.matches(&other));
@@ -224,7 +267,7 @@ mod tests {
         }
     }
     #[test]
-    fn unexpected_ports_refuse_even_with_both_required_mappings() {
+    fn unexpected_ports_preserve_cleanup_identity_but_never_provisioning_access() {
         for port in [
             "22/tcp",
             "9337/tcp",
@@ -240,10 +283,15 @@ mod tests {
             ] {
                 let mut value = row();
                 value["instances"]["ports"][port] = extra;
-                assert!(matches!(
-                    project(&value, NonZeroU64::new(42).unwrap(), &intent()),
-                    Err(Error::Invalid)
-                ));
+                let id = NonZeroU64::new(42).unwrap();
+                let observation = project(&value, id, &intent()).unwrap().unwrap();
+                assert!(matches!(observation.access(), Err(Error::Invalid)));
+                assert_eq!(observation.owned().instance_id(), id);
+                assert_eq!(observation.owned().observed_at(), 100);
+                assert!(observation.owned().matches(&intent()));
+                // Refusal cannot turn an unrelated rental into cleanup authority.
+                value["instances"]["label"] = json!("different-owner");
+                assert!(project(&value, id, &intent()).is_err());
             }
         }
     }

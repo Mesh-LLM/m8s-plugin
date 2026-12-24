@@ -383,39 +383,39 @@ fn run_with_client(
         DispatchOutcome::NotInvoked => return Err("prototype-create-not-invoked"),
         DispatchOutcome::Candidate(_) | DispatchOutcome::Ambiguous => (),
     }
-    let access = loop {
+    let observation = loop {
         if utc()? >= serving_at {
             return Err("prototype-create-unresolved-cleanup-retained");
         }
-        match cleanup.observe_owned() {
-            Ok(Some(access)) => break access,
-            Err(m8s_provider::Error::Invalid) => {
-                // No admissible access receipt. Drop requests independent cleanup
-                // and the unresolved reservation stays in the journal.
-                let _ = store.down();
-                return Err("prototype-access-refused-cleanup-retained");
-            }
-            _ => std::thread::sleep(Duration::from_secs(3)),
+        if let Ok(Some(observation)) = cleanup.observe_owned() {
+            break observation;
         }
+        std::thread::sleep(Duration::from_secs(3));
     };
+    let owned = observation.owned();
     eprintln!("prototype stage: exact-instance-network-observed");
     // Once positively bound, every subsequent outcome passes through independent
     // provider-confirmed cleanup before reporting success or inference content.
     let work = (|| {
+        // Bind before any fallible local writes or network admission. A refused
+        // port map must still reach exact-ID removal and journal finalization.
+        executor
+            .bind_observed(&store, &intent, owned)
+            .map_err(|_| ERROR)?;
         if matches!(client, Client::Token(_)) {
             // Preserve exact cleanup attribution even if SSH/admission fails.
             private_file(
                 &p.directory.join("desktop-node.json"),
                 &serde_json::to_vec(&serde_json::json!({
-                    "instance_id":access.instance_id().get(), "image":p.image,
+                    "instance_id":owned.instance_id().get(), "image":p.image,
                     "model":p.model.request_model(), "certificate_verified":false
                 }))
                 .map_err(|_| ERROR)?,
             )?;
         }
-        executor
-            .bind_observed(&store, &intent, &access)
-            .map_err(|_| ERROR)?;
+        let access = observation
+            .access()
+            .map_err(|_| "prototype-access-refused")?;
         if !matches!(p.model, DemoModel::Qwen) {
             wait_provisioning_listener(
                 access.ssh_address(),
@@ -426,10 +426,13 @@ fn run_with_client(
         // The adapter itself bounds asynchronous log generation. Do not retry
         // an authorization refusal, malformed host key, or unknown log route.
         let host_key = cleanup
-            .provisioning_host_key(&access)
+            .provisioning_host_key(access)
             .map_err(|_| "prototype-host-key-unavailable")?;
         eprintln!("prototype stage: provisioning-host-key-pinned");
-        let fresh_access = cleanup.observe_owned().map_err(|_| ERROR)?.ok_or(ERROR)?;
+        let fresh_observation = cleanup.observe_owned().map_err(|_| ERROR)?.ok_or(ERROR)?;
+        let fresh_access = fresh_observation
+            .access()
+            .map_err(|_| "prototype-access-refused")?;
         if fresh_access.instance_id() != access.instance_id() {
             return Err(ERROR);
         }
@@ -438,7 +441,7 @@ fn run_with_client(
                 token,
                 &p.directory,
                 p.control_directory.as_deref(),
-                &fresh_access,
+                fresh_access,
                 &host_key,
                 &p.image,
                 p.model,
@@ -454,7 +457,7 @@ fn run_with_client(
             node_key,
             client,
             invite,
-            &fresh_access,
+            fresh_access,
             &host_key,
             serving_at,
         ))
@@ -465,7 +468,7 @@ fn run_with_client(
     let deadline = Instant::now() + Duration::from_secs(180);
     let absent = loop {
         if let Ok(Some(receipt)) =
-            cleanup.confirm_owned_absent(&access, NonZeroU64::new(fresh.account_id).ok_or(ERROR)?)
+            cleanup.confirm_owned_absent(owned, NonZeroU64::new(fresh.account_id).ok_or(ERROR)?)
         {
             break receipt;
         }
