@@ -117,8 +117,8 @@ ForceCommand /usr/bin/python3 -I /usr/local/lib/m8s/{receiver} receive
 
 
 def authorize():
-    # OpenSSH may query twice per login. Retire the key as soon as receive()
-    # claims the one attempt. Concurrent sessions still race on O_EXCL below.
+    # OpenSSH may query twice per login. The broker removes the key before
+    # acknowledging its single receiver, even if that receiver disconnects.
     require(os.geteuid() == UID)
     try:
         (ROOT / 'provision-consumed').lstat()
@@ -145,7 +145,6 @@ def handoff(listener, channel, credential):
     _, uid, gid = struct.unpack('3i', channel.getsockopt(
         socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
     require((uid, gid) == (UID, GID))
-    require((ROOT / 'provision-consumed').is_file())
     close_listener(listener)
     # No key handoff until the public listener has actually exited.
     for name in ('handoff', 'authorized_keys', 'host_key', 'host_key.pub'):
@@ -156,7 +155,7 @@ def handoff(listener, channel, credential):
     channel.settimeout(95)
     request = channel.recv(1)
     if request:
-        require(request == b'\x01')
+        require(request == b'\x01' and (ROOT / 'provision-consumed').is_file())
         channel.sendall(credential)
 
 
@@ -182,6 +181,9 @@ def supervise(credential):
                 except socket.timeout:
                     continue
                 with channel:
+                    # Only this accepted receiver can receive the retirement
+                    # acknowledgement. Refuse queued peers immediately.
+                    broker.close()
                     channel.settimeout(5)
                     handoff(listener, channel, credential)
                 return
@@ -351,11 +353,13 @@ def receive():
     require(os.geteuid() == UID and os.environ.get('SSH_ORIGINAL_COMMAND') == 'provision-v1')
     # Bound incomplete framing without putting any secret bytes in argv/logs.
     signal.alarm(90)
-    write_new(ROOT / 'provision-consumed', b'consumed\n')
-    sync_directory(ROOT)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
         channel.connect(str(SSHD / 'handoff'))
+        # The broker has stopped sshd and removed both keys before this
+        # acknowledgement. A failed marker write or sync cannot strand SSH.
         require(channel.recv(1) == b'\x01')
+        write_new(ROOT / 'provision-consumed', b'consumed\n')
+        sync_directory(ROOT)
         config, raw, nonce, node_key = packet(sys.stdin.buffer)
         instance = (ROOT / 'instance-id').read_text()
         require(type(config.get('instance_id')) is int and str(config['instance_id']) == instance)

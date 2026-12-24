@@ -68,15 +68,38 @@ class Provision(unittest.TestCase):
                 P.receive()
             P.authorize()
             self.assertEqual(output.buffer.getvalue(), b'')
+            channel.connect.assert_called_once_with(str(P.SSHD / 'handoff'))
+            # Even a second acknowledgement cannot overwrite the marker.
             with self.assertRaises(FileExistsError):
                 P.receive()
-            channel.connect.assert_called_once_with(str(P.SSHD / 'handoff'))
+
+    @mock.patch.object(P.socket, 'socket')
+    def test_receiver_records_claim_only_after_ssh_retirement(self, local_socket):
+        channel = local_socket.return_value.__enter__.return_value
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(P, 'ROOT', Path(root)), \
+                mock.patch.object(P.os, 'geteuid', return_value=P.UID), \
+                mock.patch.dict(P.os.environ, SSH_ORIGINAL_COMMAND='provision-v1'), \
+                mock.patch.object(P.signal, 'alarm'), \
+                mock.patch.object(P, 'sync_directory', side_effect=OSError('sync failed')) as sync, \
+                mock.patch.object(P, 'packet') as packet:
+            marker = P.ROOT / 'provision-consumed'
+            channel.recv.return_value = b''
+            with self.assertRaises(ValueError):
+                P.receive()
+            self.assertFalse(marker.exists())
+            sync.assert_not_called()
+            channel.recv.return_value = b'\x01'
+            with self.assertRaises(OSError):
+                P.receive()
+            self.assertTrue(marker.is_file())
+            packet.assert_not_called()
 
     @mock.patch.object(P.socket, 'SO_PEERCRED', 17, create=True)
     def test_credential_requires_correct_peer_exited_listener_and_agent_request(self):
         with tempfile.TemporaryDirectory() as root, mock.patch.object(P, 'ROOT', Path(root)), \
                 mock.patch.object(P, 'SSHD', Path(root)):
-            (P.ROOT / 'provision-consumed').touch()
+            marker = P.ROOT / 'provision-consumed'
             listener = mock.Mock()
             listener.poll.return_value = None
             channel = mock.Mock()
@@ -90,17 +113,23 @@ class Provision(unittest.TestCase):
                 P.handoff(listener, channel, b'synthetic')
             channel.sendall.assert_not_called()
             listener.wait.return_value = 0
-            for request in (b'', b'\x01'):
+            for request, consumed in [(b'', False), (b'\x01', False), (b'\x01', True)]:
+                if consumed:
+                    marker.touch()
                 for name in ('handoff', 'authorized_keys', 'host_key', 'host_key.pub'):
                     (P.SSHD / name).touch()
                 channel.reset_mock()
                 channel.recv.return_value = request
-                P.handoff(listener, channel, b'synthetic')
+                if request and not consumed:
+                    with self.assertRaises(ValueError):
+                        P.handoff(listener, channel, b'synthetic')
+                else:
+                    P.handoff(listener, channel, b'synthetic')
                 expected = [mock.call(b'\x01')]
-                if request:
+                if consumed:
                     expected.append(mock.call(b'synthetic'))
                 self.assertEqual(channel.sendall.call_args_list, expected)
-                self.assertEqual(list(P.SSHD.iterdir()), [P.ROOT / 'provision-consumed'])
+                self.assertEqual(list(P.SSHD.iterdir()), [marker] if consumed else [])
 
     def test_tcp_policy_preserves_dynamic_inference_without_ssh_or_plain_http(self):
         ports = dict(P.tcp_permissions('32768 60999'))

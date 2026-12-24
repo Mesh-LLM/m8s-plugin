@@ -195,8 +195,10 @@ GGUF and a MeshLLM binary supporting certificate-required client mode. Create
 a fresh private fixture with `cargo run --locked -j2 -p m8s-cli --features
 prototype-vast --example native_model_fixture -- /absolute/new-fixture`.
 Mount it read-only at `/fixture` and this directory's `tests` read-only at
-`/checks` in a disposable `--network none` container. Run
-`/usr/bin/python3 /checks/qualify_native_model.py` as its entrypoint.
+`/checks` in a disposable `--network none --user 0:0` container. Use
+`--entrypoint /usr/bin/python3` with `/checks/qualify_native_model.py` as
+the argument after the image name. The check needs root to prepare the
+fixture and drop privileges before starting the worker and clients.
 The check requires a real completion through the certified client. An unsigned
 client and one certified by another issuer receive the same invite. Neither
 may discover the model or receive a completion. The worker must log the
