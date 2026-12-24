@@ -19,6 +19,7 @@ mod secrets;
 use m8s_api::Request;
 const HELP: &str = concat!(
     "m8s command guide\n",
+    "  prototype nebius --help                 B300 preflight and paid smoke (feature gated)\n",
     "  prototype stop --help                   Explicit owned-container cleanup (feature gated)\n",
     "  prototype request --help                Local mesh HTTP inference qualification only\n",
     "  init --mock --directory ABS [--json]     Fresh Unix Mock starter files only\n",

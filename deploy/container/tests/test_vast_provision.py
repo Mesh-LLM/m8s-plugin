@@ -24,6 +24,26 @@ class Provision(unittest.TestCase):
         raw = json.dumps(config or self.config()).encode()
         return P.MAGIC + struct.pack('>I', len(raw)) + raw + bytes([7])*32 + b'a'*64
 
+    def test_nebius_frame_is_separate_and_bound_to_vm(self):
+        instance = 'computeinstance-abc'
+        config = dict(self.config(), schema='m8s.nebius-node/v1', instance_id=instance, container_id=instance)
+        prefix = b'M8S-NEBIUS-PROVISION-V1\n' + self.frame(config)[len(P.MAGIC):]
+        target = dict(instance_id=instance, project='project-a', owner='owner', node_uid='node', tier='gpu')
+        def frame(fields):
+            data = json.dumps(fields).encode()
+            return prefix + struct.pack('>I', len(data)) + data + b'synthetic.token'
+        stream = io.BytesIO(frame(target))
+        self.assertEqual(json.loads(P.nebius_packet(stream, instance)[3]), target)
+        self.assertEqual(stream.read(), b'synthetic.token')
+        for bad in [self.frame(), prefix, frame(dict(target, instance_id='computeinstance-other')),
+                    frame(dict(target, extra='secret')), frame(dict(target, owner='../x'))]:
+            with self.assertRaises(ValueError):
+                P.nebius_packet(io.BytesIO(bad), instance)
+        with self.assertRaises(ValueError):
+            P.nebius_packet(io.BytesIO(frame(target)), 'computeinstance-other')
+        with self.assertRaises(ValueError):
+            P.packet(io.BytesIO(frame(target)))
+
     def test_public_key_is_exact_ed25519_wire_key_without_options(self):
         key = 'ssh-ed25519 ' + base64.b64encode(
             b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20' + bytes([9])*32).decode()

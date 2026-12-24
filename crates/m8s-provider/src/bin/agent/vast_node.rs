@@ -12,6 +12,7 @@ use m8s_bootstrap::{
     BOOT_ALPN, BootNonce, CONTROL_ALPN, EndpointId, Redemption,
     mp001::{Mp001CertificateVerifier, Mp001TrustPin},
 };
+#[cfg(feature = "vast-node")]
 use m8s_provider::vast::readonly::destroy::ScopedDestroyHttps;
 use m8s_secrets::SecretValue;
 use serde::Deserialize;
@@ -27,14 +28,14 @@ use std::{
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, &'static str>;
-const REFUSED: &str = "secure Vast node refused; owner cleanup remains required";
+const REFUSED: &str = "secure node refused; owner cleanup remains required";
 
 // Public launch policy only. Nonce, node key and provider key are separate inputs.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+struct Config<I = NonZeroU64> {
     schema: String,
-    instance_id: NonZeroU64,
+    instance_id: I,
     container_id: String,
     image_sha256: String,
     owner_endpoint: String,
@@ -52,7 +53,7 @@ struct Config {
     port: u16,
     console_port: u16,
 }
-impl Config {
+impl<I: ToString> Config<I> {
     fn valid_model_source(&self) -> bool {
         match &self.gguf {
             Some(path) => {
@@ -73,8 +74,8 @@ impl Config {
         }
     }
 
-    fn validate(&self) -> Result<()> {
-        if self.schema != "m8s.vast-node/v1"
+    fn validate(&self, schema: &str) -> Result<()> {
+        if self.schema != schema
             || self.container_id != self.instance_id.to_string()
             || self.container_id.is_empty()
             || self.container_id.len() > 128
@@ -198,15 +199,80 @@ fn announce(stage: &'static [u8]) -> Result<()> {
     output.flush().map_err(|_| REFUSED)
 }
 
+#[cfg(feature = "vast-node")]
 pub(super) fn run() -> Result<()> {
     let paths: Vec<_> = std::env::args_os().skip(2).collect();
     if paths.len() != 3 {
         return Err("usage: m8s-agent --vast-node CONFIG NONCE_FILE NODE_KEY_FILE");
     }
-    let mut config: Config =
+    run_node(&paths, "m8s.vast-node/v1", |id| vast_driver(*id)).map_err(|error| {
+        if error == REFUSED {
+            "secure Vast node refused; owner cleanup remains required"
+        } else {
+            error
+        }
+    })
+}
+
+#[cfg(feature = "vast-node")]
+fn vast_driver(instance_id: NonZeroU64) -> Result<WorkerTeardown> {
+    // Only the provider-injected per-instance credential. Never VAST_API_KEY.
+    let credential = SecretValue::new(
+        std::env::var("CONTAINER_API_KEY")
+            .map_err(|_| REFUSED)?
+            .into_bytes(),
+    );
+    let mut provider = ScopedDestroyHttps::new(instance_id, move || {
+        Ok(SecretValue::new(credential.expose().to_vec()))
+    })
+    .map_err(|_| REFUSED)?;
+    // A valid exact-ID observation is required before asserting credential
+    // presence. This is not a cryptographic proof of delete permission.
+    if provider.confirm_absent().map_err(|_| REFUSED)?.is_some() {
+        return Err(REFUSED);
+    }
+    WorkerTeardown::spawn(move |effect| match effect {
+        Effect::Drain => Outcome::Success, // Supervisor separately reaps the child.
+        Effect::Wipe => Outcome::Failure, // Ephemeral filesystem removal needs provider destruction.
+        Effect::Destroy => {
+            if provider.destroy().is_ok() {
+                Outcome::Success
+            } else {
+                Outcome::Failure
+            }
+        }
+        Effect::ConfirmAbsent => match provider.confirm_absent() {
+            Ok(Some(_)) => Outcome::ConfirmedAbsent,
+            _ => Outcome::Failure, // Revoked instance key cannot certify owner-visible absence.
+        },
+    })
+    .map_err(|_| REFUSED)
+}
+
+#[cfg(feature = "nebius-node")]
+#[path = "nebius.rs"]
+mod nebius;
+
+#[cfg(feature = "nebius-node")]
+pub(super) fn run_nebius() -> Result<()> {
+    let paths: Vec<_> = std::env::args_os().skip(2).collect();
+    if paths.len() != 4 {
+        return Err("usage: m8s-agent --nebius-node CONFIG NONCE_FILE NODE_KEY_FILE TARGET_FILE");
+    }
+    run_node::<String>(&paths, "m8s.nebius-node/v1", |id| {
+        nebius::driver(id, Path::new(&paths[3]))
+    })
+}
+
+fn run_node<I: serde::de::DeserializeOwned + ToString>(
+    paths: &[std::ffi::OsString],
+    schema: &str,
+    open_driver: impl FnOnce(&I) -> Result<WorkerTeardown>,
+) -> Result<()> {
+    let mut config: Config<I> =
         serde_json::from_slice(private_input(Path::new(&paths[0]), 65536)?.expose())
             .map_err(|_| REFUSED)?;
-    config.validate()?;
+    config.validate(schema)?;
     announce(m8s_provider::vast::provision_protocol::CONFIG)?;
     let supplied_id = std::env::var("CONTAINER_ID").map_err(|_| REFUSED)?;
     if supplied_id != config.instance_id.to_string() {
@@ -228,38 +294,8 @@ pub(super) fn run() -> Result<()> {
     let verifier = Mp001CertificateVerifier::new(pin, std::mem::take(&mut config.trust))
         .map_err(|_| REFUSED)?;
     announce(m8s_provider::vast::provision_protocol::IDENTITY)?;
-    // Only the provider-injected per-instance credential. Never VAST_API_KEY.
-    let credential = SecretValue::new(
-        std::env::var("CONTAINER_API_KEY")
-            .map_err(|_| REFUSED)?
-            .into_bytes(),
-    );
-    let mut provider = ScopedDestroyHttps::new(config.instance_id, move || {
-        Ok(SecretValue::new(credential.expose().to_vec()))
-    })
-    .map_err(|_| REFUSED)?;
-    // A valid exact-ID observation is required before asserting credential
-    // presence. This is not a cryptographic proof of delete permission.
-    if provider.confirm_absent().map_err(|_| REFUSED)?.is_some() {
-        return Err(REFUSED);
-    }
+    let mut driver = open_driver(&config.instance_id)?;
     announce(m8s_provider::vast::provision_protocol::PROVIDER)?;
-    let mut driver = WorkerTeardown::spawn(move |effect| match effect {
-        Effect::Drain => Outcome::Success, // Supervisor separately reaps the child.
-        Effect::Wipe => Outcome::Failure, // Ephemeral filesystem removal needs provider destruction.
-        Effect::Destroy => {
-            if provider.destroy().is_ok() {
-                Outcome::Success
-            } else {
-                Outcome::Failure
-            }
-        }
-        Effect::ConfirmAbsent => match provider.confirm_absent() {
-            Ok(Some(_)) => Outcome::ConfirmedAbsent,
-            _ => Outcome::Failure, // Revoked instance key cannot certify owner-visible absence.
-        },
-    })
-    .map_err(|_| REFUSED)?;
     let result = run_supervised(
         config,
         node_key_path,
@@ -287,8 +323,8 @@ pub(super) fn run() -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_supervised(
-    config: Config,
+fn run_supervised<I: ToString>(
+    config: Config<I>,
     node_key: PathBuf,
     secret_key: iroh::SecretKey,
     node: EndpointId,
@@ -469,7 +505,7 @@ mod tests {
     }
     #[test]
     fn trusted_config_limits_are_checked_without_io() {
-        assert!(valid().validate().is_ok());
+        assert!(valid().validate("m8s.vast-node/v1").is_ok());
         for mutate in [
             (|c: &mut Config| c.max_lifetime_seconds = 1801) as fn(&mut Config),
             |c| c.heartbeat_ttl_seconds = 601,
@@ -484,7 +520,7 @@ mod tests {
         ] {
             let mut config = valid();
             mutate(&mut config);
-            assert!(config.validate().is_err());
+            assert!(config.validate("m8s.vast-node/v1").is_err());
         }
     }
     #[test]

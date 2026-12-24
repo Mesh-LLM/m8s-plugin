@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Restricted SSH provisioning for one Vast node; never an owner signer.
+"""Restricted SSH provisioning for one Vast or Nebius node; never an owner signer.
 
 Public SSH host identity is emitted for exact-instance authenticated log lookup.
 The caller must pin that identity before opening the provisioning connection.
@@ -9,6 +9,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import struct
 import subprocess
@@ -69,24 +70,31 @@ def sync_directory(path):
         os.close(fd)
 
 
-def serve(receiver="vast_provision.py"):
+def serve(receiver="vast_provision.py", *, nebius=False):
     require(receiver in ("vast_provision.py", "token_provision.py"))
+    require(not nebius or receiver == "vast_provision.py")
     require(os.geteuid() == 0)
     key = public_key(os.environ.get('M8S_PROVISION_SSH_KEY', ''))
     instance = os.environ.get('CONTAINER_ID', '')
-    require(instance.isascii() and instance.isdecimal() and 0 < int(instance) < 2**64)
-    credential = os.environ.get('CONTAINER_API_KEY', '').encode('ascii')
-    require(0 < len(credential) <= 4096 and all(33 <= b <= 126 for b in credential))
+    command = receiver + (' receive-nebius' if nebius else ' receive')
+    if nebius:
+        require(re.fullmatch(r'computeinstance-[a-zA-Z0-9-]{1,112}', instance))
+        require('CONTAINER_API_KEY' not in os.environ)
+    else:
+        require(instance.isascii() and instance.isdecimal() and 0 < int(instance) < 2**64)
+        credential = os.environ.get('CONTAINER_API_KEY', '').encode('ascii')
+        require(0 < len(credential) <= 4096 and all(33 <= b <= 126 for b in credential))
     # All directories and files belong to this new container. Existing state
     # refuses startup; no credential reset or destructive recovery is attempted.
     ROOT.mkdir(mode=0o700)
     os.chown(ROOT, UID, GID)
     SSHD.mkdir(mode=0o755)
     write_new(ROOT / 'instance-id', instance.encode('ascii'))
-    write_new(ROOT / 'instance-api-key', credential)
-    del credential
+    if not nebius:
+        write_new(ROOT / 'instance-api-key', credential)
+        del credential
     write_new(SSHD / 'authorized_keys',
-              ('restrict,command="/usr/bin/python3 /usr/local/lib/m8s/' + receiver + ' receive" '
+              ('restrict,command="/usr/bin/python3 /usr/local/lib/m8s/' + command + '" '
                + key + '\n').encode('ascii'), 0, 0)
     # sshd reads authorized_keys under the target user's identity. This file is
     # public and root-owned; host private keys in the same directory stay 0600.
@@ -99,7 +107,7 @@ def serve(receiver="vast_provision.py"):
     host = (SSHD / 'host_key.pub').read_text().split()
     require(len(host) >= 2)
     host = public_key(' '.join(host[:2]))
-    config = '''Port 2222
+    config = f'''Port 2222
 ListenAddress 0.0.0.0
 HostKey /run/m8s-sshd/host_key
 PidFile /run/m8s-sshd/sshd.pid
@@ -122,9 +130,8 @@ MaxAuthTries 2
 MaxSessions 1
 LoginGraceTime 20
 LogLevel ERROR
-ForceCommand /usr/bin/python3 /usr/local/lib/m8s/vast_provision.py receive
+ForceCommand /usr/bin/python3 /usr/local/lib/m8s/{command}
 '''
-    config = config.replace('vast_provision.py receive', receiver + ' receive')
     write_new(SSHD / 'sshd_config', config.encode('ascii'), 0, 0)
     sync_directory(ROOT)
     sync_directory(SSHD)
@@ -142,14 +149,15 @@ def exact(stream, size):
     return bytes(data)
 
 
-def packet(stream):
-    require(exact(stream, len(MAGIC)) == MAGIC)
+def packet(stream, nebius=False):
+    magic = b'M8S-NEBIUS-PROVISION-V1\n' if nebius else MAGIC
+    require(exact(stream, len(magic)) == magic)
     length = struct.unpack('>I', exact(stream, 4))[0]
     require(0 < length <= 8192)
     config_bytes = exact(stream, length)
     config = json.loads(config_bytes, object_pairs_hook=unique)
     require(type(config) is dict and set(config) == CONFIG_FIELDS
-            and config.get('schema') == 'm8s.vast-node/v1')
+            and config.get('schema') == ('m8s.nebius-node/v1' if nebius else 'm8s.vast-node/v1'))
     # The full schema is additionally checked by the Rust node before bootstrap.
     require(config.get('program') == '/opt/mesh/mesh-llm')
     require((config.get('model') == MODEL
@@ -159,25 +167,50 @@ def packet(stream):
     nonce = exact(stream, 32)
     node_key = exact(stream, 64)
     require(all(b in b'0123456789abcdef' for b in node_key))
-    require(stream.read(1) == b'')
+    if not nebius:
+        require(stream.read(1) == b'')
     return config, config_bytes, nonce, node_key
 
 
-def receive():
+def nebius_packet(stream, instance):
+    config, raw, nonce, node_key = packet(stream, nebius=True)
+    require(config['instance_id'] == config['container_id'] == instance)
+    length = struct.unpack('>I', exact(stream, 4))[0]
+    require(0 < length <= 4096)
+    target = exact(stream, length)
+    fields = json.loads(target, object_pairs_hook=unique)
+    require(type(fields) is dict and set(fields) == {'instance_id', 'project', 'owner', 'node_uid', 'tier'})
+    require(fields['instance_id'] == instance and all(
+        type(value) is str and re.fullmatch('[a-zA-Z0-9_-]{1,128}', value)
+        for value in fields.values()))
+    return raw, nonce, node_key, target
+
+
+def receive(nebius=False):
     require(os.geteuid() == UID and os.environ.get('SSH_ORIGINAL_COMMAND') == 'provision-v1')
     # Bound incomplete framing without putting any secret bytes in argv/logs.
     signal.alarm(90)
     write_new(ROOT / 'provision-consumed', b'consumed\n')
     sync_directory(ROOT)
-    config, raw, nonce, node_key = packet(sys.stdin.buffer)
     instance = (ROOT / 'instance-id').read_text()
-    require(type(config.get('instance_id')) is int and str(config['instance_id']) == instance)
-    require(config.get('container_id') == instance)
+    if nebius:
+        # Read the exact prefix without buffering. After exec, only the Rust
+        # agent reads the remaining short-lived bearer directly from fd 0.
+        raw, nonce, node_key, target = nebius_packet(sys.stdin.buffer.raw, instance)
+        write_new(ROOT / 'target.json', target)
+    else:
+        config, raw, nonce, node_key = packet(sys.stdin.buffer)
+        require(type(config.get('instance_id')) is int and str(config['instance_id']) == instance)
+        require(config.get('container_id') == instance)
     write_new(ROOT / 'config.json', raw)
     write_new(ROOT / 'nonce', nonce)
     write_new(ROOT / 'node-key', node_key)
     sync_directory(ROOT)
     signal.alarm(0)
+    if nebius:
+        os.execve('/usr/local/bin/m8s-agent', ['m8s-agent', '--nebius-node',
+                  str(ROOT / 'config.json'), str(ROOT / 'nonce'), str(ROOT / 'node-key'),
+                  str(ROOT / 'target.json')], {'PATH': '/usr/bin:/bin', 'CONTAINER_ID': instance})
     credential = (ROOT / 'instance-api-key').read_text()
     require(0 < len(credential) <= 4096 and all(33 <= ord(b) <= 126 for b in credential))
     # Agent clears the native model child's environment. Only the scoped
@@ -190,8 +223,9 @@ def receive():
 
 if __name__ == '__main__':
     try:
-        require(len(sys.argv) == 2 and sys.argv[1] in ('serve', 'receive'))
-        {'serve': serve, 'receive': receive}[sys.argv[1]]()
+        require(len(sys.argv) == 2 and sys.argv[1] in ('serve', 'receive', 'serve-nebius', 'receive-nebius'))
+        action, _, provider = sys.argv[1].partition('-')
+        {'serve': serve, 'receive': receive}[action](nebius=provider == 'nebius')
     except Exception:
-        print('Vast provisioning refused; owner cleanup required', file=sys.stderr)
+        print('Node provisioning refused; owner cleanup required', file=sys.stderr)
         sys.exit(1)

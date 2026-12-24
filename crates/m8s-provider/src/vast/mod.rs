@@ -7,7 +7,7 @@ use m8s_core::{Instance, InstanceState, Observation, Offer};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(all(unix, feature = "vast-launch-https"))]
+#[cfg(all(unix, any(feature = "vast-launch-https", feature = "nebius-provision")))]
 pub mod provision;
 pub mod provision_protocol;
 
