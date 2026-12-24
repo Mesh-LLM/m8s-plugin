@@ -28,7 +28,7 @@ Use the provider's recommended CUDA 13 image, pinned by its current image ID.
 
 Build from the workspace root on Unix with `/usr/bin/python3` and OpenSSL.
 The CLI embeds the runner and guest. Preflight exchanges a token and reads
-the image, subnet, project platform, tenant quota and inventories. It cannot
+the image, subnet, project platform, tenant GPU, VM and disk count allowances and inventories. It cannot
 verify capacity, delete permission, or final billing.
 
 ```sh
@@ -51,7 +51,7 @@ supply all four arguments below. The same options apply to `smoke.py launch`.
 
 The operator must confirm the [compute rate](https://docs.nebius.com/compute/resources/pricing)
 and additional exposure before launch. At $9.50 per GPU-hour the runner reserves
-4,750,000 micro-USD for 20 minutes plus 10 minutes of cleanup. A $10 authorization
+4,750,000 micro-USD for 20 minutes plus 10 minutes of cleanup. The Network SSD floor for that window is 6,225 micro-USD, included once in the additional reserve at $0.071/GiB per 730 hours. A $10 authorization
 leaves at most 5,250,000 micro-USD for additional charges. This local admission
 check cannot impose a provider billing cap during an outage. Keep the runs
 directory intact. Reusing a claim or finding a prior launch without matched
@@ -94,3 +94,73 @@ References: [image compatibility](https://docs.nebius.com/compute/storage/boot-d
 [serial logs](https://docs.nebius.com/compute/monitoring/serial-logs),
 [log authentication](https://docs.nebius.com/observability/logs/logcli),
 [managed-disk deletion](https://docs.nebius.com/compute/virtual-machines/delete).
+
+## Stock Mesh qualification
+
+This is an experimental operator command. No stock Nebius GPU inference or
+live cleanup is established by the local checks. The normal plugin and daemon
+retain their existing provider gates.
+
+The [stock recipe](../../deploy/container/Dockerfile.nebius-stock) consumes the
+[official Mesh v0.80.0 release](https://github.com/mesh-llm/mesh-llm/releases/tag/v0.80.0),
+`mesh-llm-x86_64-unknown-linux-gnu-cuda-13.tar.gz`. The pinned product includes
+SM103, cuBLAS and libcudart. Use the matching Mac client for this qualification.
+This release differs from the earlier accepted Vast main revision and the
+plugin SDK pin. The inspected v0.81.0 CUDA 13 download declared a CPU product.
+Do not silently substitute it.
+
+Build from an empty private context outside the checkout. Copy only the
+recipe, the archive renamed to `stock-product.tar.gz`, and
+`token_provision.py`, `token_status.py`, `vast_provision.py` from
+`deploy/container`. Place the image ID file and export outside the context.
+
+```sh
+umask 077
+docker build --platform linux/amd64 --iidfile "$PRIVATE/iid" \
+  -f "$CONTEXT/Dockerfile.nebius-stock" "$CONTEXT"
+python3 -B deploy/container/qualify_stock_ssh.py --nebius "$(cat "$PRIVATE/iid")"
+docker save --platform linux/amd64 "$(cat "$PRIVATE/iid")" > "$PRIVATE/worker.tar"
+python3 -c 'import json,sys,tarfile
+with tarfile.open(sys.argv[1]) as archive:
+    print("sha256:" + json.load(archive.extractfile("manifest.json"))[0]["Config"].split("/")[-1])' "$PRIVATE/worker.tar"
+```
+
+Use the printed **config digest** for `--worker-image` with
+`--worker-archive /absolute/private/worker.tar`. The archive must be a
+trusted single-image export. The owner validates its config, records its
+SHA-256 and streams it over pinned SSH. The VM restricts TCP 2223 to a
+one-shot unprivileged receiver. The boot script closes that listener and
+checks the hash before loading the image. The worker uses TCP 2222 with
+a separate host pin and direct UDP 40100. An alternative already published
+public `ghcr.io/mesh-llm/NAME@sha256:…` needs no archive. Never pass registry
+credentials to the VM.
+
+Before a paid attempt, confirm active tenant/project, disk capacity and IP
+quota, current [compute and disk rates](https://docs.nebius.com/compute/resources/pricing),
+[network rates](https://nebius.com/prices), taxes, and outstanding liabilities.
+Use a fresh CUDA 13 B300 image with Docker, NVIDIA Container Toolkit, SSH,
+curl and systemd. Verify the actual serial stream labels bind the VM ID and
+that owner upload bandwidth fits the 580-second transfer deadline. A local
+archive of 1.85 GB needs over 26 Mbps before overhead. The run requires
+empty project VM, disk and allocation inventories. Keep the key valid and
+the owner awake and online through cleanup.
+
+Use `mesh` in place of `launch` with the same account, image, subnet,
+private attempt directory, unique authorization and budget arguments above.
+Add `--worker-image`, the optional archive, and `--token-target` pointing to
+a [private token-only selection](../../docs/V0_TOKEN_JOIN.md). Keep the
+model-free client alive. Never put the invitation in command arguments.
+The single CREATE follows a detached cleanup acknowledgement. The owner
+checks the running resource, image-bound serial pin, selected mesh, sole
+remote peer, Qwen discovery and exact native completion identity. A separate
+serial observation requires a container process with at least 8192 MiB of
+GPU memory. This is residency evidence, not kernel profiling. The run
+requests destruction immediately after the canary or on failure, then
+requires all three inventories empty. Retire the disposable owner mesh
+after use. Deleting a local token file does not revoke an invite.
+
+Local checks covered the isolated worker refusal, cancellation and deadline
+paths, private passive target validation, and an SSH transfer with synthetic
+bytes and simulated Docker loading. Provider serial labels, actual image
+loading, network reachability, model download, GPU execution and cloud
+cleanup remain live gates. The historical standalone smoke cannot satisfy them.

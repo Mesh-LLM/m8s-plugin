@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_smoke import Fake, smoke
 
@@ -50,7 +50,8 @@ class Lifecycle(unittest.TestCase):
             self.assertTrue((self.run / "reaper-ready.json").is_file())
             self.assertNotIn("/synthetic/key", json.dumps(body))
             self.submit.append(body)
-            self.api.rows["instances"].append({"metadata": dict(body["metadata"], id="vm")})
+            self.api.rows["instances"].append({"metadata": dict(body["metadata"], id="vm"),
+                                               "status": {"state": "RUNNING"}})
         if origin == smoke.LOGS:
             result = {"schema": "m8s.nebius-gpu-smoke/v1", "owner": self.plan["owner"],
                       "instance_id": "vm", "success": True, "model": smoke.MODEL,
@@ -91,6 +92,88 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.execute()
         self.assertEqual(len(self.submit), 1)
+
+    def mesh(self):
+        self.args.command = "mesh"
+        self.args.worker_image = "ghcr.io/mesh-llm/m8s-worker@sha256:" + "d" * 64
+        self.args.token_target = "fixture"
+        self.args.worker_archive = None
+        stock = Mock()
+        stock.IMAGE = r"ghcr.io/mesh-llm/.*"
+        stock.prepare.return_value = ({"mesh_id": "a"*16}, b"synthetic-invite")
+        stock.cloud.return_value = "public-config"
+        stock.host_key.return_value = "verified-host-key"
+        stock.gpu_resident.return_value = True
+        stock.join.return_value = {"success": True, "certificate_verified": False}
+        return stock
+
+    def test_stock_one_shot_and_teardown(self):
+        stock = self.mesh()
+        with patch.object(smoke, "stock", stock, create=True):
+            receipt = self.execute()
+        self.assertTrue(receipt["cleanup"]["provider_confirmed_absent"])
+        self.assertFalse(receipt["inference"]["certificate_verified"])
+        self.assertTrue(receipt["inference"]["gpu_residency_observed"])
+        self.assertEqual(len(self.submit), 1)
+        self.assertNotIn("synthetic-invite", json.dumps(self.submit))
+        self.assertEqual(self.submit[0]["spec"]["cloudInitUserData"], "public-config")
+        stock.join.assert_called_once()
+        for path in self.run.glob("*.json"):
+            self.assertNotIn("synthetic-invite", path.read_text())
+
+    def test_archive_is_sent_once_before_join(self):
+        stock = self.mesh()
+        self.args.worker_archive = "/private/synthetic.tar"
+        stock.archive_digest.return_value = "e"*64
+        def tick(seconds):
+            if seconds != 5:
+                self.tick(seconds)
+        with patch.object(smoke, "stock", stock, create=True), patch.object(smoke, "Client", self.client), \
+                patch.object(smoke.subprocess, "Popen", self.arm), patch.object(smoke.time, "sleep", tick), \
+                contextlib.redirect_stdout(io.StringIO()):
+            smoke.launch(self.args)
+        stock.transfer.assert_called_once()
+        stock.join.assert_called_once()
+        calls = [call[0] for call in stock.method_calls]
+        self.assertLess(calls.index("transfer"), calls.index("join"))
+        self.assertNotIn(self.args.worker_archive, json.dumps(self.submit))
+
+    def test_stock_failure_cleans_without_retry(self):
+        stock = self.mesh()
+        stock.join.side_effect = ValueError("synthetic-invite")
+        with patch.object(smoke, "stock", stock, create=True):
+            with self.assertRaisesRegex(smoke.Refused, "^ValueError; provider-confirmed cleanup completed$"):
+                self.execute()
+        self.assertFalse((self.run / "inference-evidence.json").exists())
+        self.assertTrue((self.run / "cleanup-evidence.json").exists())
+        stock.join.assert_called_once()
+
+    def test_stock_requires_empty_allocation_inventory_before_claim(self):
+        stock = self.mesh()
+        self.api.rows["allocations"].append({"metadata": {"id": "unrelated"}})
+        with patch.object(smoke, "stock", stock, create=True):
+            with self.assertRaises(smoke.Refused):
+                self.execute()
+        self.assertFalse(self.submit)
+        self.assertFalse(self.run.exists())
+
+    def test_storage_floor_included_once(self):
+        floor = 6225
+        self.assertEqual(smoke.quote(4_750_000 + floor, floor)["storage_floor_in_additional_micro_usd"], floor)
+        with self.assertRaises(smoke.Refused):
+            smoke.quote(10_000_000, floor - 1)
+
+    def test_missing_usage_cannot_be_treated_as_zero_when_used(self):
+        client = Mock()
+        def read(path):
+            if "compute.disk.count" in path:
+                return {"spec": {"limit": "1"}, "status": {"state": "STATE_ACTIVE",
+                                                             "usageState": "USAGE_STATE_USED"}}
+            return self.call(path)
+        client.call.side_effect = read
+        client.inventory.side_effect = self.inventory
+        with self.assertRaisesRegex(smoke.Refused, "compute.disk.count"):
+            smoke.preflight(client, smoke.make_plan(self.args))
 
     def test_budget_too_small(self):
         self.args.budget_micro_usd -= 1

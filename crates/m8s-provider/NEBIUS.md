@@ -15,9 +15,27 @@ tokens, provisions a single B300, and verifies cleanup. Build the CLI with
 `prototype-nebius` to include this runner. The normal daemon keeps its live
 launch gate closed. The smoke VM receives no account credentials.
 
+## Stock Mesh qualification path
+
+The operator-only `m8s prototype nebius mesh` command uses the existing
+[private token target](../../docs/V0_TOKEN_JOIN.md) and the stock supervisor.
+See the [qualification runbook](../../tools/nebius-smoke/README.md#stock-mesh-qualification)
+for image pins, delivery and outstanding gates. The owner retains Nebius API
+access and deletion responsibility. There is no cloud IAM identity or bearer
+to mint or revoke on the worker. One fresh SSH key authorizes restricted
+commands on one VM. Worker teardown removes its authorized key and the
+owner deletes the temporary private key. The provider can inspect the invite
+and inference data. Use a disposable mesh and retire its invitation afterward.
+
+The SDK adapter in `plugin/src/operator.rs` still uses Vast offer and machine
+numbers. Nebius IDs stay strings and do not enter that adapter. The shared
+worker protocol and canary checks are available in the explicit operator
+command only. No production plugin booking, live stock inference or certificate
+claim is made here.
+
 ## Experimental native node
 
-The one-shot CLI still runs the standalone GPU test. The following features are
+The separate `launch` command runs the standalone GPU test. The following features are
 separate building blocks for the native mesh path.
 
 | Feature | Purpose |

@@ -32,6 +32,10 @@ No admission policy is silently disabled. Certified admission is tracked in
 - Removal requires matching provider-confirmed absence. Failed or unsettled
   attempts retain their reservations; stopped instances are not destroyed.
 
+The [Nebius qualification command](tools/nebius-smoke/README.md#stock-mesh-qualification)
+is an experimental operator path for one B300. It has separate image and
+cleanup gates and has not passed live stock-Mesh acceptance.
+
 ## Build and configuration
 
 ```sh
