@@ -61,25 +61,12 @@ struct Plan {
     policy: AdminBudget,
     request: BudgetRequest,
 }
-// Both published stock receipts identify Blackwell-only binaries. A new
-// digest still needs independent SM86 product and worker qualification.
+// Reject arbitrary digests and the previous Blackwell-only or incompatible bundles.
 fn glimmer_image_candidate(image: &str) -> bool {
-    let Ok(stock) = serde_json::from_str::<serde_json::Value>(include_str!(
-        "../../../../deploy/container/stock-image.json"
-    )) else {
-        return false;
-    };
-    let Some((_, digest)) = image.rsplit_once("@sha256:") else {
-        return false;
-    };
-    digest.len() == 64
-        && digest.bytes().all(|b| b.is_ascii_hexdigit())
-        && ["image", "live_accepted_image"].iter().all(|field| {
-            stock[*field]
-                .as_str()
-                .and_then(|pin| pin.rsplit_once("@sha256:"))
-                .is_some_and(|(_, old)| !old.eq_ignore_ascii_case(digest))
-        })
+    serde_json::from_str::<serde_json::Value>(include_str!(
+        "../../../../deploy/container/worker-image.json"
+    ))
+    .is_ok_and(|contract| contract["image"] == image)
 }
 fn load(path: &Path) -> Result<Plan> {
     let bytes = super::super::models::load_bytes(path).map_err(|_| ERROR)?;
@@ -90,7 +77,9 @@ fn load(path: &Path) -> Result<Plan> {
     if (p.token_target.is_some()
         && (p.attachment.is_some() || !matches!(p.model, DemoModel::Qwen38 | DemoModel::Glimmer)))
         || (matches!(p.model, DemoModel::Glimmer)
-            && (p.tier != "glimmer-30b" || !glimmer_image_candidate(&p.image)))
+            && (p.token_target.is_none()
+                || p.tier != "glimmer-30b"
+                || !glimmer_image_candidate(&p.image)))
         || !p.model.accepts_disk(p.disk_gb)
         || p.schema != "m8s.vast-demo/v1"
         || p.owner != p.policy.owner
@@ -865,7 +854,12 @@ mod allowance_tests {
             assert!(!glimmer_image_candidate(stock[field].as_str().unwrap()));
         }
         assert!(!glimmer_image_candidate("example:latest"));
-        assert!(glimmer_image_candidate(&format!(
+        let worker: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../deploy/container/worker-image.json"
+        ))
+        .unwrap();
+        assert!(glimmer_image_candidate(worker["image"].as_str().unwrap()));
+        assert!(!glimmer_image_candidate(&format!(
             "example@sha256:{}",
             "a".repeat(64)
         )));

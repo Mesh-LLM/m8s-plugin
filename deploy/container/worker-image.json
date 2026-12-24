@@ -1,0 +1,16 @@
+{
+  "schema": "m8s.stock-worker-build/v1",
+  "image": "ghcr.io/joabzzz/m8s-prototype@sha256:911ad6ddc0ba0d8eb457deadd56f6bede8d6e33415e3dff8aba78d9ea1f3132c",
+  "source_repository": "https://github.com/Mesh-LLM/mesh-llm",
+  "source_revision": "ad237997506ee31297749f656483ab0c14fd093f",
+  "product_version": "0.81.0",
+  "product_archive_sha256": "f6fab93db43efab0c9cead1928cfd6c0c97af47b57764cfe0fa872112c525eb2",
+  "native_abi": "0.1.91",
+  "runtime_release": "0.80.13",
+  "runtime_archive_sha256": "4132e5306f8365c650718779cb75ea3bddc2fbaa0735e61e4c887eb48c017de5",
+  "target": "x86_64-unknown-linux-gnu",
+  "cuda_major": 12,
+  "gpu_arches": ["61", "75", "80", "86", "89", "90", "120"],
+  "runtime_base": "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09",
+  "qualification": "Local SSH refusal, cancellation, deadline and Mesh join. Live RTX 3090, Glimmer 30B, Goose chat and confirmed removal. See docs/GLIMMER.md."
+}

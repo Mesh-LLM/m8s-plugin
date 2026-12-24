@@ -208,6 +208,13 @@ pub(super) async fn serve(
                     .map(str::to_owned)
                 });
                 if let Ok(discovered) = model_result {
+                    // Mesh 0.81 omits the revision in completed responses. Require
+                    // the exact pinned discovery alias before submitting a canary.
+                    if matches!(model, super::demo_model::DemoModel::Glimmer)
+                        && discovered != model.request_model()
+                    {
+                        return Err("token-model-unpinned");
+                    }
                     eprintln!("prototype stage: token-worker-model-observed");
                     let status = tokio::task::block_in_place(|| client.check_target())?;
                     if !sole_worker(&status, id)? {

@@ -7,6 +7,7 @@ Mesh stdout/stderr are suppressed because they may contain an invite.
 """
 import json
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -34,7 +35,13 @@ def packet(stream):
     common.require(config['schema'] == 'm8s.token-join/v0')
     common.require(type(config['instance_id']) is int and 0 < config['instance_id'] < 2**64)
     common.require(type(config['lifetime_seconds']) is int and 1 <= config['lifetime_seconds'] <= 1500)
-    common.require(config['model'] in (common.QWEN38_MODEL_REF, common.GLIMMER_MODEL_REF))
+    # The controller chooses an approved profile. The image accepts a pinned
+    # HF text GGUF, never options, mutable refs, URLs or local paths.
+    model = config['model']
+    common.require(type(model) is str and re.fullmatch(
+        r'[A-Za-z0-9][A-Za-z0-9_-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}'
+        r'@[a-f0-9]{40}/[A-Za-z0-9][A-Za-z0-9_.-]{0,190}\.gguf', model)
+        and '..' not in model and not model.split('/')[-1].lower().startswith('mmproj'))
     for field, sizes in [('image_sha256', (64,)), ('mesh_id', (16, 32, 64))]:
         value = config[field]
         common.require(type(value) is str and len(value) in sizes and all(c in '0123456789abcdef' for c in value))
@@ -59,7 +66,7 @@ def start_worker(config):
                                       'LD_LIBRARY_PATH': '/usr/local/nvidia/lib64:/usr/local/nvidia/lib',
                                       'HOME': str(common.ROOT),
                                       'MESH_LLM_NODE_KEY_PATH': str(common.ROOT / 'node.key'),
-                                      'MESH_LLM_NATIVE_RUNTIME_BUNDLE_DIR': '/opt/mesh/native-runtimes',
+                                      'MESH_LLM_NATIVE_RUNTIME_BUNDLE_DIR': ('/opt/skippy/native-runtimes' if os.path.isdir('/opt/skippy/native-runtimes') else '/opt/mesh/native-runtimes'),
                                       'MESH_LLM_NO_DEFAULT_PLUGINS': '1',
                                       'HF_HUB_DISABLE_IMPLICIT_TOKEN': 'true',
                                       'HF_HUB_CACHE': str(common.ROOT / 'hf-cache'),

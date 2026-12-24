@@ -1,8 +1,45 @@
 # Muse Glimmer 30B on one RTX 3090
 
-**Experimental.** The [recorded Qwen run](V0_ACCEPTANCE.md) used Blackwell.
-Glimmer still needs measured Metal and Ampere runs, an SM86 stock worker digest,
-a live plugin handshake and a provider removal receipt.
+The [previous Qwen run](V0_ACCEPTANCE.md) used a Blackwell-only worker.
+The current generic [worker](../deploy/container/worker-image.json) uses the
+stock Mesh host with an external CUDA 12 runtime. It downloads the selected
+model after boot. The controller restricts this profile to the tested
+text-only GGUF and a single RTX 3090.
+
+## Live result on December 23, 2026
+
+[Watch the 50-second run](assets/glimmer-demo.mp4). Setup and idle waits
+are shortened. The two recorded chat responses run at their original speed.
+The final card reports separate timed requests on the same rental.
+
+| Observation | Result |
+| --- | --- |
+| Vast offer | One RTX 3090 with 24 GB, 64 GB disk |
+| Hourly rates | $0.197778 GPU + $0.019048 storage, plus $0.003907/GB transfer |
+| Launch to verified chat | 8 min 44 s, including image pull and cold model download |
+| Goose app responses | 7.347 s and 2.617 s end to end |
+| Additional timed responses | 107 tokens at 18.07 tokens/s and 189 at 17.80 tokens/s |
+| Launch to confirmed removal | 9 min 23 s |
+
+The app used AAIF Goose's OpenAI adapter with two user messages and retained
+the first answer for the follow-up. Only one peer was present. A separate
+pair of non-streaming requests through the passive client used the local
+benchmark prompts, low reasoning effort, no draft, one slot and 4,096 tokens.
+The 3090 host averaged 39% higher decode throughput than the two direct Metal
+runs. These short runs use different serving software. They establish usable
+remote inference, not peak GPU throughput or a guarantee for other hosts.
+Provider utilization sampling did not establish individual layer placement.
+
+The first attempt terminated before inference because Mesh rejected the
+GPU bundle inside a CPU product directory. The corrected worker keeps
+Skippy separate. For each attempt, the independent watchdog armed before
+CREATE, bound the exact instance, and recorded provider-confirmed absence.
+Fresh account inventory checks also found zero instances and zero volumes.
+The successful controller recorded owner-routed inference and removal, with
+no certificate claim. Both attempts retained their accounting reservations
+($1.191926 and $1.354848). The observed balance fell by about $0.075 across
+the tests. This is provisional and can change as transfer charges settle.
+No Nebius resources were used.
 
 ## Run locally first
 
@@ -19,34 +56,37 @@ scripts/glimmer-local "$HOME/Library/Caches/m8s-glimmer" --download
 
 Use `--server /absolute/path/to/llama-server` for a non-default binary.
 Without `--download`, the test requires the exact existing file in that directory.
-The 48 GB M4 Pro and 24 GB RTX 3090 have enough nominal memory for the
-weights. Measure actual usable memory, KV cache and compute buffers on each
-host. Vision, speculative decoding and long context are outside this test.
+On the 48 GB M4 Pro, llama.cpp b13678 loaded the model in 13.08 s.
+The two complete replies took 12.12 s and 6.25 s with native decode rates
+of 12.90 and 12.85 tokens/s. A separate 0.81.0 Mesh worker on that Mac
+answered through a second, passive Mesh client at 12.60 tokens/s. Vision, speculative decoding and long context are outside this test.
 
 ## Mesh upgrade decision
 
-The plugin SDK and stock build are pinned to Mesh 0.78.0 at `28094433`.
+The plugin SDK moved from Mesh 0.78.0 to 0.81.0 at `ad237997`.
 [Mesh 0.81.0](https://github.com/Mesh-LLM/mesh-llm/releases/tag/v0.81.0)
 moves Skippy out of the repository and raises the plugin rmcp requirement
 to 3.4. The standalone plugin already locks rmcp 3.8.0. The desktop uses a
 separate lockfile for Goose. Keep those dependency trees separate.
 
 `scripts/check-mesh-upgrade` tests the release commit in a temporary plugin
-workspace. It leaves candidate lock and manifest files under
-`plugin/target/sdk-candidate` on success. Before updating the source pin, check
-the manifest and run the host handshake and MCP status test in [the validation
-notes](V0_VALIDATION.md). Requalify the stock builder against external Skippy,
-native ABI, model alias, join file, status and cancellation behavior independently.
-Changing the plugin SDK alone cannot make a Blackwell image serve on Ampere.
+workspace. The 0.81.0 host registered `m8s.compute` and `m8s.status` and
+returned a Glimmer status through MCP. The release supplies a CPU runtime
+even in the Linux CUDA archive. Keep Skippy 0.80.13 in a separate directory
+as documented in the [worker recipe](../deploy/container/README.md).
+
+The Metal run and a separate two-node Mesh run returned full answers.
+Mesh 0.81.0 advertises the exact revision-qualified alias in `/v1/models` but
+returns `meta-models/Muse-Glimmer-30B-GGUF:Q4_K_M` in the completion.
+Require the revision during discovery and the exact returned name afterward.
+Neither is a cryptographic attestation of the provider.
 
 ## Prepare a live run
 
-1. Follow the [worker recipe](../deploy/container/README.md). For the stock
-   **builder** add `--build-arg M8S_CUDA_ARCH=86`. Verify SM86 in the resulting
-   runtime manifest. Package the full stock product and updated provisioning
-   scripts, test the worker locally and pin the qualified immutable digest.
-   The two published SM120 images are refused for Glimmer. A different digest
-   alone does not prove compatibility.
+1. Use the published [generic worker digest](../deploy/container/worker-image.json).
+   Its SSH supervisor passed local rejection, cancellation and deadline
+   checks. An isolated local container joined an ephemeral Mesh client and
+   began the model download before the live trial.
 2. Build the CLI and plugin as described in the [README](../README.md).
    From [the inert plan](v0-plan.template.json), set both `model` and `tier` to
    `glimmer-30b`, set `disk_gb` to 64–128, and use the new worker digest.
@@ -67,9 +107,9 @@ m8s prototype vast-preflight --credential-file "$SELECTED_ENV" --account "$ACCOU
 ```
 
 4. Set `M8S_CLI`, `M8S_PLUGIN` and `M8S_V0_PLAN` to the canonical absolute
-   paths. Use the desktop's **Start GPU** once. The plugin reads the model from
+   paths, and set `M8S_GLIMMER=1` in m8s-app. Use the desktop's **Start GPU** once. The plugin reads the model from
    the plan and rechecks the selected machine when quoting and launching.
-   Verify one remote peer, the exact native response identity, a completed
+   Verify one remote peer, the expected completion alias, a completed
    canary and two actual Goose chat turns. Record load time and per-turn
    latency. Token mode never claims an owner certificate.
 5. Choose **End session** and wait for provider-confirmed removal. Independently

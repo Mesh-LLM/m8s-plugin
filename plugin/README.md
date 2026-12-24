@@ -63,8 +63,8 @@ launch by deleting its intent or accounting files. See the
 The controller executable is configured separately. For legacy status only,
 set `M8S_CONTROL_SOCKET` to the owner controller socket.
 
-The SDK pin is upstream main `2809443345ea8134db62a8b433f5bb2bb5f1d123`.
-Actual stock-main host registration and an MCP status call passed; see
+The SDK pin is upstream v0.81.0 at `ad237997506ee31297749f656483ab0c14fd093f`.
+The 0.81.0 host registered both tools and answered a Glimmer MCP status request. For historical Qwen tests see
 [the validation checkpoint](../docs/V0_VALIDATION.md). The shared operation adapter
 subsequently passed real app booking, canary, two chat turns and independently
 confirmed cleanup; see [acceptance scope](../docs/V0_ACCEPTANCE.md).

@@ -28,9 +28,7 @@ impl DemoModel {
     }
     pub(super) fn served(self) -> &'static str {
         match self {
-            Self::Glimmer => {
-                "local-gguf/sha256-3a88e8242222facbfb35e6bef3e11132ef7454fc76d7b5070ba40ed2b566cf16"
-            }
+            Self::Glimmer => "meta-models/Muse-Glimmer-30B-GGUF:Q4_K_M",
             Self::Qwen => {
                 "local-gguf/sha256-74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
             }

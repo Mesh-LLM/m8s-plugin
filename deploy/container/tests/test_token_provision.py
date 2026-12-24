@@ -19,7 +19,6 @@ class TokenProvisionTests(unittest.TestCase):
         data=json.dumps(config or self.config()).encode()
         return target.MAGIC+struct.pack('>I',len(data))+data+struct.pack('>I',len(token))+token
     def test_glimmer_worker_uses_only_the_exact_pinned_file(self):
-        import hashlib
         config = self.config()
         config['model'] = target.common.GLIMMER_MODEL_REF
         parsed, _ = target.packet(io.BytesIO(self.frame(config)))
@@ -28,13 +27,14 @@ class TokenProvisionTests(unittest.TestCase):
         repo, revision = source.split('@')
         contract = json.loads((ROOT / 'glimmer-model-artifact.json').read_text())
         self.assertEqual(repo, contract['model'])
-        canonical = dict(schema_version=1, source='hugging-face-gguf', repository=repo,
-                         revision=revision, files=[dict(path=filename, bytes=contract['bytes'],
-                                                       sha256=contract['sha256'])])
-        digest = hashlib.sha256(json.dumps(canonical, separators=(',', ':')).encode()).hexdigest()
+        self.assertEqual(contract['sha256'], '4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e')
         for path in ['crates/m8s-cli/src/prototype/demo_model.rs', 'plugin/src/operator.rs']:
-            self.assertIn('local-gguf/sha256-' + digest, (ROOT.parents[1] / path).read_text())
-        for bad in [config['model'].replace(revision, 'main'), source+'/mmproj.gguf']:
+            self.assertIn(repo + ':Q4_K_M', (ROOT.parents[1] / path).read_text())
+        self.assertIn(source + ':Q4_K_M', (ROOT.parents[1] / 'crates/m8s-cli/src/prototype/demo_model.rs').read_text())
+        other = 'example/Model@' + '1' * 40 + '/weights.gguf'
+        self.assertEqual(target.packet(io.BytesIO(self.frame(dict(config, model=other))))[0]['model'], other)
+        for bad in [config['model'].replace(revision, 'main'), source+'/mmproj.gguf', source+'/../payload.gguf',
+                    '-x/'+other, 'https://'+other, source+'/nested/file.gguf', source+'/a.gguf --join']:
             with self.assertRaises(ValueError):
                 target.packet(io.BytesIO(self.frame(dict(config, model=bad))))
 

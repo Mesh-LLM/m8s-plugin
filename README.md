@@ -1,6 +1,6 @@
 # m8s-plugin
 
-[Experimental Glimmer 30B and RTX 3090 setup](docs/GLIMMER.md) · Pending live qualification
+[Watch Muse Glimmer 30B on a rented RTX 3090](docs/assets/glimmer-demo.mp4) · [Measurements and setup](docs/GLIMMER.md)
 
 <a href="docs/assets/qwen27-demo.mp4"><img src="docs/assets/qwen27-demo.gif" width="640" alt="Live demo: book a GPU, inspect the mesh, chat with Qwen 27B, and release compute"></a>
 

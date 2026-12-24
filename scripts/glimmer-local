@@ -29,7 +29,7 @@ def main():
     if not binary:
         parser.error('Install llama-server b10353 or newer or select it with --server')
     version = subprocess.check_output([binary, '--version'], stderr=subprocess.STDOUT, text=True)
-    build = re.search(r'version: (\d+)', version)
+    build = re.search(r'build (\d+)', version) or re.search(r'version: (\d+)', version)
     if not build or int(build.group(1)) < 10353:
         parser.error('Glimmer needs llama-server b10353 or newer. Found ' + version.splitlines()[0])
     repo, ref = GLIMMER_MODEL_REF.split('@')

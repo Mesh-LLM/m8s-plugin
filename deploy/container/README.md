@@ -7,7 +7,27 @@ Historical build/run receipts and accounting notes were preserved privately and
 removed from this source guide. [Historical evidence scope](../../docs/HISTORICAL_EVIDENCE.md)
 explains the earlier certified private-fork demonstrations. They are not v0 proof.
 
-## Stock-Mesh worker
+## Generic Mesh 0.81 worker
+
+[Worker contract](worker-image.json) · [Glimmer instructions](../../docs/GLIMMER.md)
+
+Run `deploy/container/build-worker /absolute/path/to/release-cache` from the
+repository root. The helper stages only the two public release archives,
+the Dockerfile and three scripts. The Dockerfile verifies both digests.
+No baked-in GGUF, token, model cache or provider credential is needed.
+The controller selects the pinned Hugging Face reference in the encrypted
+join frame. Only pinned top-level text GGUF filenames are accepted.
+
+Mesh's Linux CUDA archive carries a CPU product manifest. Put the matching
+Skippy CUDA bundle under `/opt/skippy/native-runtimes` and pass it through
+`MESH_LLM_NATIVE_RUNTIME_BUNDLE_DIR`. Do not place it beside the CPU
+bundle. The Mesh runtime validates the single adjacent product path at
+startup, even when `runtime list` discovers both bundles. The original
+digest beginning `3cb48cd1` failed that check and must not be used.
+Verify a real isolated join in addition to the local SSH refusal, cancel
+and deadline checks before promoting a new digest.
+
+## Historical 0.78 stock worker
 
 `Dockerfile.stock` packages a complete unmodified upstream Linux CUDA product,
 `token_provision.py`, `token_status.py`, and the shared restricted SSH setup in `vast_provision.py`.

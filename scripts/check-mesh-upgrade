@@ -2,7 +2,7 @@
 # Resolve and test a candidate plugin SDK without modifying the accepted pins.
 set -eu
 cd "$(dirname "$0")/.."
-candidate=ad237997506ee31297749f656483ab0c14fd093f
+candidate=${1:-ad237997506ee31297749f656483ab0c14fd093f}
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/plugin"
@@ -10,8 +10,9 @@ cp -R plugin/src plugin/Cargo.lock plugin/plugin.toml "$scratch/plugin/"
 # Point the path dependency at the real workspace so inherited metadata resolves.
 python3 - "$scratch/plugin/Cargo.toml" "$candidate" <<'PY'
 import json, pathlib, sys
+assert len(sys.argv[2]) == 40 and all(c in '0123456789abcdef' for c in sys.argv[2])
 source = pathlib.Path('plugin/Cargo.toml').read_text()
-old = '2809443345ea8134db62a8b433f5bb2bb5f1d123'
+old = source.split('rev = "', 1)[1].split('"', 1)[0]
 assert source.count(old) == 1
 pathlib.Path(sys.argv[1]).write_text(source.replace(old, sys.argv[2]).replace(
     '"../crates/m8s-cli"', json.dumps(str(pathlib.Path('crates/m8s-cli').resolve()))))
