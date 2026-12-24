@@ -67,6 +67,9 @@ jobs:
       - name: Test Nebius smoke safety without credentials
         run: python3 -B -m unittest discover -s tools/nebius-smoke -v
 
+      - name: Test Vast isolation in disposable offline containers
+        run: ./scripts/test-vast-isolation
+
       - name: Run mock demo
         run: |
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"

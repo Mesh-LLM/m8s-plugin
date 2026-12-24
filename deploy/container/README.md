@@ -7,6 +7,65 @@ Historical build/run receipts and accounting notes were preserved privately and
 removed from this source guide. [Historical evidence scope](../../docs/HISTORICAL_EVIDENCE.md)
 explains the earlier certified private-fork demonstrations. They are not v0 proof.
 
+## Worker isolation
+
+The launcher checks the running instance's port map before provisioning and
+again after pinning the SSH host key. Only TCP 2222 and UDP 40100 are allowed.
+After a positive observation the launcher records the owned instance ID
+before permitting network access. An extra mapping, even a null entry,
+blocks provisioning and preserves the ID for cleanup. If a required mapping
+is missing or malformed without an extra entry, the launcher retries the
+initial observation until its deadline. Without a positive observation it
+records no ID and retains the independent watchdog and reservation. Removal
+requires provider-confirmed absence. Unknown billing retains its reservation.
+
+Both images require Linux amd64, Landlock ABI 4 or later, access to the
+Landlock system calls and an ephemeral port range starting at 16384 or higher.
+Unsupported hosts fail closed. Existing digests retain their previous behavior.
+Qualify a rebuilt image on the intended kernel before paid use.
+
+| Access path | Certified prototype | Stock token-only v0 |
+| --- | --- | --- |
+| SSH on TCP 2222 | The first authenticated provisioning claim stops the listener and removes its keys. Only the established session continues. | The launch key permits one join and repeated read-only status polls. The SSH listener stays up for those polls. |
+| UDP 40100 | Bootstrap and control require the launching client's exact iroh identity. | Stock Mesh uses its join token. This mode cannot guarantee admission of only the client and the worker. |
+| Model and console | The agent checks the native owner ID against its signing key and rejects extra trusted owners. | The supervisor checks mesh and node identity through the local console. |
+| Instance credential | A root broker checks the local receiver's UID and GID, waits for SSH shutdown and sends the credential over a socket on request from the protected agent. | The entrypoint discards the credential before starting SSH. Independent owner cleanup is required. |
+
+SSH accepts only the launch Ed25519 key, disables forwarding, PTYs, startup
+scripts and root login, and forces the image's receiver command. The provider
+still injects the instance key into the initial environment. Neither image
+writes it to a file or passes it to the model.
+
+Workers require UID and GID 65532 with no extra groups or active capabilities.
+They disable core dumps and privilege gains on exec and use umask 077.
+[Landlock](https://docs.kernel.org/userspace-api/landlock.html) confines file
+writes to the worker home, shared memory and existing device I/O. TCP connects
+are limited to 53, 443, 9337 and the kernel ephemeral range. Stock also needs
+3131 for the supervisor's status probe. TCP binds allow 9337, 3131, port zero
+and the ephemeral range for Mesh's dynamic local HTTP backend.
+
+The certified agent disables process dumping before requesting the credential.
+It checks the container's IPv4 and IPv6 TCP tables under `/proc/self/net`
+before bootstrap and every second during supervision. Any non-loopback listener,
+a listener on 2222, or an unreadable or malformed table triggers shutdown and
+cleanup. This cannot prevent brief exposure between checks. Rebuild the agent
+and provisioner together.
+
+`Dockerfile.agent` updates both files and preserves the base image's user and
+startup command. Deploy that overlay directly only on a qualified Vast base
+that already starts the root broker with OpenSSH and the m8s account. A
+non-SSH base such as `Dockerfile.source` remains a non-SSH runtime. For CPU
+packaging, pass the overlay's immutable digest as `AGENT_IMAGE` to
+`Dockerfile.vast`, which supplies the SSH runtime. The pinned Qwen recipe
+`Dockerfile.agent-update` checks broker prerequisites at build time.
+
+**Limits.** Mapped ports remain reachable at the network layer. TCP rules
+filter port numbers across destinations. They do not filter hostnames, IP
+addresses or UDP. The certified native mesh trusts certificates from its
+issuer. Dedicated launches generate a fresh signing key. An attached owner
+may already have signed other devices. These controls assume a trusted GPU
+host and provider.
+
 ## Stock-Mesh worker
 
 `Dockerfile.stock` packages a complete unmodified upstream Linux CUDA product,
@@ -120,6 +179,32 @@ python3 -B -m unittest discover -s deploy/container/tests -v
 
 These use synthetic files, archives and fake programs; they make no provider
 calls and do not establish real GPU inference or provider cleanup.
+
+### Offline isolation checks
+
+Run `scripts/test-vast-isolation` on Linux amd64 with Docker. Four disposable
+containers run with networking disabled. They check inherited restrictions,
+SSH refusal and retirement, agent startup with a synthetic credential and stock
+status polling after a failed join. The Linux provider tests also exercise
+loopback TLS with an unrelated peer on both certified protocols.
+
+### Certified inference qualification
+
+To check actual inference, use the hardened CPU image containing the small
+GGUF and a MeshLLM binary supporting certificate-required client mode. Create
+a fresh private fixture with `cargo run --locked -j2 -p m8s-cli --features
+prototype-vast --example native_model_fixture -- /absolute/new-fixture`.
+Mount it read-only at `/fixture` and this directory's `tests` read-only at
+`/checks` in a disposable `--network none --user 0:0` container. Use
+`--entrypoint /usr/bin/python3` with `/checks/qualify_native_model.py` as
+the argument after the image name. The check needs root to prepare the
+fixture and drop privileges before starting the worker and clients.
+The check requires a real completion through the certified client. An unsigned
+client and one certified by another issuer receive the same invite. Neither
+may discover the model or receive a completion. The worker must log the
+corresponding owner-policy rejection for each client. A timeout
+or missing log is inconclusive and fails the check. Remove the temporary
+fixture after use. Neither the fixture nor test image belongs in a release.
 
 ## Local SSH qualification
 

@@ -14,6 +14,9 @@ import subprocess
 import sys
 import time
 import urllib.request
+# Isolated Python omits the script directory. Import only our installed siblings.
+if __name__ == '__main__':
+    sys.path.insert(0, '/usr/local/lib/m8s')
 import vast_provision as common
 import token_status
 
@@ -63,6 +66,7 @@ def start_worker(config):
                                  env={'PATH': '/usr/local/nvidia/bin:/usr/bin:/bin',
                                       'LD_LIBRARY_PATH': '/usr/local/nvidia/lib64:/usr/local/nvidia/lib',
                                       'HOME': str(common.ROOT),
+                                      'TMPDIR': str(common.ROOT),
                                       'MESH_LLM_NODE_KEY_PATH': str(common.ROOT / 'node.key'),
                                       'MESH_LLM_NATIVE_RUNTIME_BUNDLE_DIR': '/opt/mesh/native-runtimes',
                                       'MESH_LLM_NO_DEFAULT_PLUGINS': '1',
@@ -114,6 +118,9 @@ def receive(nebius=False):
     common.sync_directory(common.ROOT)
     config, token = packet(sys.stdin.buffer, nebius)
     common.require(str(config['instance_id']) == (common.ROOT / 'instance-id').read_text())
+    # The supervisor polls the local console and passes the restrictions to
+    # every native worker, including a replacement after a download failure.
+    common.restrict_worker(status_probe=True)
     common.write_new(common.ROOT / 'join-token', token)
     del token
     common.sync_directory(common.ROOT)
@@ -196,7 +203,7 @@ if __name__ == '__main__':
         common.require(len(sys.argv) == 2 and sys.argv[1] in ('serve', 'receive', 'serve-nebius', 'receive-nebius'))
         action, _, provider = sys.argv[1].partition('-')
         if action == 'serve':
-            common.serve('token_provision.py', nebius=provider == 'nebius')
+            common.serve(stock=True, nebius=provider == 'nebius')
         else:
             receive(nebius=provider == 'nebius')
     except Exception:

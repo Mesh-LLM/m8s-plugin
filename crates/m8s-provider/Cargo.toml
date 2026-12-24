@@ -19,7 +19,7 @@ vast-watchdog = ["vast-scoped-destroy-https", "dep:libc"]
 vast-launch-https = ["vast-scoped-destroy-https", "dep:libc", "dep:tokio"]
 agent-runtime = ["dep:m8s-agent", "dep:signal-hook", "dep:libc"]
 vast-node = ["secure-node-runtime", "vast-scoped-destroy-https"]
-secure-node-runtime = ["agent-runtime", "dep:nix", "dep:iroh", "dep:tokio", "m8s-agent/secure-runtime", "dep:m8s-bootstrap", "dep:mesh-llm-identity", "dep:zeroize"]
+secure-node-runtime = ["agent-runtime", "dep:nix", "nix/process", "dep:iroh", "dep:tokio", "m8s-agent/secure-runtime", "dep:m8s-bootstrap", "dep:mesh-llm-identity", "dep:zeroize"]
 
 [dependencies]
 m8s-core.workspace = true

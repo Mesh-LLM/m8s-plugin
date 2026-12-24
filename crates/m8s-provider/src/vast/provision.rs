@@ -1,5 +1,6 @@
 //! Restricted owner-to-node SSH provisioning. TLS bootstrap still separately
 //! authenticates the owner/node and consumes the nonce before native startup.
+use super::provision_protocol::{API_PORT, CONSOLE_PORT, CONTROL_BIND};
 #[cfg(feature = "vast-launch-https")]
 use crate::vast::readonly::{access::NodeAccess, provisioning_log::HostPublicKey};
 use crate::{Error, Result};
@@ -148,6 +149,9 @@ pub(crate) fn encode<'a>(
         || FIELDS.iter().any(|name| !object.contains_key(*name))
         || config["schema"] != schema
         || config["container_id"] != instance
+        || config["bind_address"] != CONTROL_BIND
+        || config["port"] != API_PORT
+        || config["console_port"] != CONSOLE_PORT
         || config["program"] != "/opt/mesh/mesh-llm"
         || !(matches!(
             (config["model"].as_str(), config["gguf"].as_str()),

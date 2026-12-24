@@ -1,5 +1,6 @@
 //! Explicit node entrypoint. Owner signing keys and account credentials are never
 //! loaded here. The launching owner must already hold durable cleanup custody.
+use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks};
 use m8s_agent::{
     Effect, Outcome,
     node::{
@@ -12,10 +13,15 @@ use m8s_bootstrap::{
     BOOT_ALPN, BootNonce, CONTROL_ALPN, EndpointId, Redemption,
     mp001::{Mp001CertificateVerifier, Mp001TrustPin},
 };
+use m8s_provider::vast::provision_protocol::{API_PORT, CONSOLE_PORT, CONTROL_BIND};
 #[cfg(feature = "vast-node")]
 use m8s_provider::vast::readonly::destroy::ScopedDestroyHttps;
 use m8s_secrets::SecretValue;
 use serde::Deserialize;
+#[cfg(feature = "vast-node")]
+use std::os::fd::AsFd;
+#[cfg(any(test, feature = "vast-node"))]
+use std::os::unix::net::UnixStream;
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -27,8 +33,36 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[path = "listeners.rs"]
+mod listeners;
+
 type Result<T> = std::result::Result<T, &'static str>;
-const REFUSED: &str = "secure node refused; owner cleanup remains required";
+const REFUSED: &str = "secure Vast node refused; owner cleanup remains required";
+
+// This endpoint is only for bootstrap and control. MeshLLM runs a separate
+// endpoint with its own certificate policy. Never admit a control delegate,
+// even if a future bootstrap bundle contains an expanded ACL.
+#[derive(Debug)]
+struct OwnerOnly(EndpointId);
+
+impl OwnerOnly {
+    fn authorize(&self, peer: EndpointId) -> AfterHandshakeOutcome {
+        if peer == self.0 {
+            AfterHandshakeOutcome::Accept
+        } else {
+            AfterHandshakeOutcome::Reject {
+                error_code: 1u32.into(),
+                reason: b"refused".to_vec(),
+            }
+        }
+    }
+}
+
+impl EndpointHooks for OwnerOnly {
+    async fn after_handshake(&self, connection: &Connection) -> AfterHandshakeOutcome {
+        self.authorize(EndpointId(*connection.remote_id().as_bytes()))
+    }
+}
 
 // Public launch policy only. Nonce, node key and provider key are separate inputs.
 #[derive(Deserialize)]
@@ -74,7 +108,7 @@ impl<I: ToString> Config<I> {
         }
     }
 
-    fn validate(&self, schema: &str) -> Result<()> {
+    fn validate(&self, schema: &str) -> Result<(EndpointId, Mp001TrustPin)> {
         if self.schema != schema
             || self.container_id != self.instance_id.to_string()
             || self.container_id.is_empty()
@@ -86,15 +120,13 @@ impl<I: ToString> Config<I> {
             || self.owner_address.port() == 0
             || self.owner_address.ip().is_unspecified()
             || self.owner_address.ip().is_multicast()
-            || self.bind_address.port() == 0
-            || self.bind_address.ip().is_multicast()
+            || self.bind_address != CONTROL_BIND.parse::<SocketAddr>().map_err(|_| REFUSED)?
             || self.max_lifetime_seconds <= 0
             || self.max_lifetime_seconds > 1800
             || self.heartbeat_ttl_seconds == 0
             || self.heartbeat_ttl_seconds > self.max_lifetime_seconds as u64
-            || self.port == 0
-            || self.console_port == 0
-            || self.port == self.console_port
+            || self.port != API_PORT
+            || self.console_port != CONSOLE_PORT
             || !self.valid_model_source()
             || self.model.is_empty()
             || self.model.len() > 128
@@ -103,15 +135,21 @@ impl<I: ToString> Config<I> {
         {
             return Err(REFUSED);
         }
-        for value in [
-            &self.image_sha256,
-            &self.owner_endpoint,
-            &self.owner_signing_key,
-            &self.mesh_owner_id,
-        ] {
-            decode32(value.as_bytes())?;
+        decode32(self.image_sha256.as_bytes())?;
+        let owner = EndpointId(*decode32(self.owner_endpoint.as_bytes())?);
+        let pin = Mp001TrustPin::new(owner, *decode32(self.owner_signing_key.as_bytes())?)
+            .map_err(|_| REFUSED)?;
+        // Never pass an independently chosen --trust-owner to the native child.
+        if self.mesh_owner_id != pin.owner_id()
+            || self
+                .trust
+                .trusted_owners
+                .iter()
+                .any(|entry| entry.owner_id != pin.owner_id())
+        {
+            return Err(REFUSED);
         }
-        Ok(())
+        Ok((owner, pin))
     }
 }
 fn decode32(value: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
@@ -199,29 +237,62 @@ fn announce(stage: &'static [u8]) -> Result<()> {
     output.flush().map_err(|_| REFUSED)
 }
 
+// The SSH receiver passes a single, already connected local socket on stdin.
+// Read without stdio buffering so no duplicate secret is left in a global buffer.
+#[cfg(any(test, feature = "vast-node"))]
+fn read_credential(mut source: impl Read + Write) -> Result<SecretValue> {
+    source.write_all(&[1]).map_err(|_| REFUSED)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(4097));
+    source
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|_| REFUSED)?;
+    if bytes.is_empty() || bytes.len() > 4096 || !bytes.iter().all(|b| (33..=126).contains(b)) {
+        return Err(REFUSED);
+    }
+    Ok(SecretValue::new(std::mem::take(&mut *bytes)))
+}
+
+#[cfg(target_os = "linux")]
+fn protect_agent() -> Result<()> {
+    // Never expose provider memory to same-UID native children through ptrace
+    // or /proc. This flag has to be set AFTER the receiver execs the agent.
+    use nix::sys::prctl;
+    if nix::unistd::Uid::effective().as_raw() != 65532
+        || !prctl::get_no_new_privs().map_err(|_| REFUSED)?
+        || std::env::var_os("CONTAINER_API_KEY").is_some()
+    {
+        return Err(REFUSED);
+    }
+    prctl::set_dumpable(false).map_err(|_| REFUSED)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn protect_agent() -> Result<()> {
+    Err(REFUSED)
+}
+
 #[cfg(feature = "vast-node")]
 pub(super) fn run() -> Result<()> {
     let paths: Vec<_> = std::env::args_os().skip(2).collect();
     if paths.len() != 3 {
         return Err("usage: m8s-agent --vast-node CONFIG NONCE_FILE NODE_KEY_FILE");
     }
-    run_node(&paths, "m8s.vast-node/v1", |id| vast_driver(*id)).map_err(|error| {
-        if error == REFUSED {
-            "secure Vast node refused; owner cleanup remains required"
-        } else {
-            error
-        }
-    })
+    run_node(&paths, "m8s.vast-node/v1", |id| vast_driver(*id))
 }
-
 #[cfg(feature = "vast-node")]
 fn vast_driver(instance_id: NonZeroU64) -> Result<WorkerTeardown> {
-    // Only the provider-injected per-instance credential. Never VAST_API_KEY.
-    let credential = SecretValue::new(
-        std::env::var("CONTAINER_API_KEY")
-            .map_err(|_| REFUSED)?
-            .into_bytes(),
+    let channel = UnixStream::from(
+        std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|_| REFUSED)?,
     );
+    channel
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|_| REFUSED)?;
+    let credential = read_credential(channel)?;
+    announce(m8s_provider::vast::provision_protocol::IDENTITY)?;
     let mut provider = ScopedDestroyHttps::new(instance_id, move || {
         Ok(SecretValue::new(credential.expose().to_vec()))
     })
@@ -231,6 +302,7 @@ fn vast_driver(instance_id: NonZeroU64) -> Result<WorkerTeardown> {
     if provider.confirm_absent().map_err(|_| REFUSED)?.is_some() {
         return Err(REFUSED);
     }
+    announce(m8s_provider::vast::provision_protocol::PROVIDER)?;
     WorkerTeardown::spawn(move |effect| match effect {
         Effect::Drain => Outcome::Success, // Supervisor separately reaps the child.
         Effect::Wipe => Outcome::Failure, // Ephemeral filesystem removal needs provider destruction.
@@ -248,7 +320,6 @@ fn vast_driver(instance_id: NonZeroU64) -> Result<WorkerTeardown> {
     })
     .map_err(|_| REFUSED)
 }
-
 #[cfg(feature = "nebius-node")]
 #[path = "nebius.rs"]
 mod nebius;
@@ -260,7 +331,10 @@ pub(super) fn run_nebius() -> Result<()> {
         return Err("usage: m8s-agent --nebius-node CONFIG NONCE_FILE NODE_KEY_FILE TARGET_FILE");
     }
     run_node::<String>(&paths, "m8s.nebius-node/v1", |id| {
-        nebius::driver(id, Path::new(&paths[3]))
+        announce(m8s_provider::vast::provision_protocol::IDENTITY)?;
+        let driver = nebius::driver(id, Path::new(&paths[3]))?;
+        announce(m8s_provider::vast::provision_protocol::PROVIDER)?;
+        Ok(driver)
     })
 }
 
@@ -269,10 +343,11 @@ fn run_node<I: serde::de::DeserializeOwned + ToString>(
     schema: &str,
     open_driver: impl FnOnce(&I) -> Result<WorkerTeardown>,
 ) -> Result<()> {
+    protect_agent()?;
     let mut config: Config<I> =
         serde_json::from_slice(private_input(Path::new(&paths[0]), 65536)?.expose())
             .map_err(|_| REFUSED)?;
-    config.validate(schema)?;
+    let (owner, pin) = config.validate(schema)?;
     announce(m8s_provider::vast::provision_protocol::CONFIG)?;
     let supplied_id = std::env::var("CONTAINER_ID").map_err(|_| REFUSED)?;
     if supplied_id != config.instance_id.to_string() {
@@ -288,14 +363,12 @@ fn run_node<I: serde::de::DeserializeOwned + ToString>(
     let node_key = decode32(encoded_key.as_bytes())?;
     let secret_key = iroh::SecretKey::from_bytes(&node_key);
     let node = EndpointId(*secret_key.public().as_bytes());
-    let owner = EndpointId(*decode32(config.owner_endpoint.as_bytes())?);
-    let pin = Mp001TrustPin::new(owner, *decode32(config.owner_signing_key.as_bytes())?)
-        .map_err(|_| REFUSED)?;
+    if node == owner {
+        return Err(REFUSED);
+    }
     let verifier = Mp001CertificateVerifier::new(pin, std::mem::take(&mut config.trust))
         .map_err(|_| REFUSED)?;
-    announce(m8s_provider::vast::provision_protocol::IDENTITY)?;
     let mut driver = open_driver(&config.instance_id)?;
-    announce(m8s_provider::vast::provision_protocol::PROVIDER)?;
     let result = run_supervised(
         config,
         node_key_path,
@@ -322,6 +395,27 @@ fn run_node<I: serde::de::DeserializeOwned + ToString>(
     Err(REFUSED)
 }
 
+// No relay registration competing with the native mesh endpoint using the
+// same certified node identity.
+async fn bind_control(
+    secret_key: iroh::SecretKey,
+    owner: EndpointId,
+    address: SocketAddr,
+) -> Result<iroh::Endpoint> {
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(secret_key)
+        .hooks(OwnerOnly(owner))
+        .clear_ip_transports()
+        .bind_addr(address)
+        .map_err(|_| REFUSED)?
+        .clear_relay_transports()
+        .clear_address_lookup()
+        .alpns(vec![BOOT_ALPN.to_vec(), CONTROL_ALPN.to_vec()])
+        .bind()
+        .await
+        .map_err(|_| REFUSED)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_supervised<I: ToString>(
     config: Config<I>,
@@ -342,21 +436,11 @@ fn run_supervised<I: ToString>(
         if signals.requested() {
             return Err(REFUSED);
         }
-        // Dedicated direct control endpoint. No relay registration competing with
-        // the native mesh endpoint using the same certified node identity.
-        let binding = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .secret_key(secret_key)
-            .clear_ip_transports()
-            .bind_addr(config.bind_address)
-            .map_err(|_| REFUSED)?
-            .clear_relay_transports()
-            .clear_address_lookup()
-            .alpns(vec![BOOT_ALPN.to_vec(), CONTROL_ALPN.to_vec()])
-            .bind();
+        listeners::check().await?;
+        let binding = bind_control(secret_key, owner, config.bind_address);
         let endpoint = tokio::time::timeout(Duration::from_secs(10), binding)
             .await
-            .map_err(|_| REFUSED)?
-            .map_err(|_| REFUSED)?;
+            .map_err(|_| REFUSED)??;
         announce(m8s_provider::vast::provision_protocol::LISTENING)?;
         let owner_address =
             iroh::EndpointAddr::new(iroh::PublicKey::from_bytes(&owner.0).map_err(|_| REFUSED)?)
@@ -405,9 +489,21 @@ fn run_supervised<I: ToString>(
             plan,
             driver,
             async {
-                while !signals.requested() {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
+                let shutdown = async {
+                    while !signals.requested() {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                };
+                let exposure = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if listeners::check().await.is_err() {
+                            eprintln!("m8s native diagnostic: node-policy-error");
+                            return;
+                        }
+                    }
+                };
+                tokio::select! { () = shutdown => (), () = exposure => () }
             },
             clock,
         )
@@ -431,6 +527,33 @@ fn run_supervised<I: ToString>(
 mod tests {
     use super::*;
     use std::{io::Write, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn broker_credential_is_bounded_and_never_trimmed() {
+        let (mut broker, agent) = UnixStream::pair().unwrap();
+        broker.write_all(b"synthetic-only").unwrap();
+        broker.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(read_credential(agent).unwrap().expose(), b"synthetic-only");
+        let mut request = Vec::new();
+        broker.read_to_end(&mut request).unwrap();
+        assert_eq!(request, [1]);
+        let exchange = |data: &[u8]| {
+            let (mut broker, agent) = UnixStream::pair().unwrap();
+            broker.write_all(data).unwrap();
+            broker.shutdown(std::net::Shutdown::Write).unwrap();
+            read_credential(agent)
+        };
+        assert!(exchange(&[b'x'; 4096]).is_ok());
+        for invalid in [
+            b"".as_slice(),
+            b"key\n",
+            b"two words",
+            &[0xff],
+            &[b'x'; 4097],
+        ] {
+            assert_eq!(exchange(invalid).err(), Some(REFUSED));
+        }
+    }
 
     #[test]
     fn private_inputs_reject_aliases_permissions_and_oversize() {
@@ -488,10 +611,12 @@ mod tests {
             container_id: "42".into(),
             image_sha256: "11".repeat(32),
             owner_endpoint: "22".repeat(32),
-            owner_signing_key: "33".repeat(32),
-            mesh_owner_id: "44".repeat(32),
+            owner_signing_key: "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+                .into(),
+            mesh_owner_id: "fe812c12f3ab4ce6ac5db69ac352f906cb1b11ef43fb33e252ef7ff552263889"
+                .into(),
             owner_address: "192.0.2.1:1234".parse().unwrap(),
-            bind_address: "0.0.0.0:7000".parse().unwrap(),
+            bind_address: "0.0.0.0:40100".parse().unwrap(),
             trust: Default::default(),
             program: "/opt/mesh/mesh-llm".into(),
             gguf: Some("/models/qwen.gguf".into()),
@@ -499,8 +624,8 @@ mod tests {
             model: "qwen".into(),
             heartbeat_ttl_seconds: 30,
             max_lifetime_seconds: 600,
-            port: 8080,
-            console_port: 8081,
+            port: 9337,
+            console_port: 3131,
         }
     }
     #[test]
@@ -513,7 +638,11 @@ mod tests {
             |c| c.owner_address = "192.0.2.1:0".parse().unwrap(),
             |c| c.owner_endpoint = "XX".repeat(32),
             |c| c.program = "mesh-llm".into(),
-            |c| c.port = c.console_port,
+            |c| c.port = 2222,
+            |c| c.console_port = 2222,
+            |c| c.bind_address = "0.0.0.0:7000".parse().unwrap(),
+            |c| c.mesh_owner_id = "44".repeat(32),
+            |c| c.trust.add_trusted_owner("44".repeat(32), None),
             |c| c.container_id = "43".into(),
             |c| c.model = "other-model".into(),
             |c| c.schema = "unknown".into(),
@@ -523,6 +652,58 @@ mod tests {
             assert!(config.validate("m8s.vast-node/v1").is_err());
         }
     }
+    #[test]
+    fn control_hook_only_accepts_the_pinned_client() {
+        let (owner, _) = valid().validate("m8s.vast-node/v1").unwrap();
+        let hook = OwnerOnly(owner);
+        assert!(matches!(
+            hook.authorize(owner),
+            AfterHandshakeOutcome::Accept
+        ));
+        let mut other = owner;
+        other.0[31] ^= 1;
+        assert!(matches!(
+            hook.authorize(other),
+            AfterHandshakeOutcome::Reject { .. }
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires UDP loopback and netmon")]
+    async fn vast_control_rejects_third_endpoint_on_both_protocols() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let node_key = iroh::SecretKey::from_bytes(&[1; 32]);
+            let owner_key = iroh::SecretKey::from_bytes(&[2; 32]);
+            let node_id = EndpointId(*node_key.public().as_bytes());
+            let owner_id = EndpointId(*owner_key.public().as_bytes());
+            let node = bind_control(node_key, owner_id, local).await.unwrap();
+            let owner = bind_control(owner_key, node_id, local).await.unwrap();
+            let stranger = bind_control(iroh::SecretKey::from_bytes(&[3; 32]), node_id, local)
+                .await
+                .unwrap();
+            let addr = iroh::EndpointAddr::new(node.id()).with_ip_addr(node.bound_sockets()[0]);
+            for alpn in [BOOT_ALPN, CONTROL_ALPN] {
+                for peer in [&stranger, &owner] {
+                    let (client, server) = tokio::join!(peer.connect(addr.clone(), alpn), async {
+                        node.accept().await.unwrap().await
+                    });
+                    if peer.id() == owner.id() {
+                        assert_eq!(server.unwrap().remote_id(), owner.id());
+                        assert_eq!(client.unwrap().remote_id(), node.id());
+                    } else {
+                        assert!(matches!(
+                            server,
+                            Err(iroh::endpoint::ConnectingError::LocallyRejected { .. })
+                        ));
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn key_encoding_is_exact_and_error_is_static() {
         assert_eq!(*decode32("01".repeat(32).as_bytes()).unwrap(), [1; 32]);

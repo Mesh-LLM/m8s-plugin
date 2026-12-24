@@ -113,7 +113,7 @@ mod tests {
             "trust":{},"program":"/opt/mesh/mesh-llm",
             "gguf":"/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
             "material_root":"/var/lib/m8s/material","model":"qwen2.5-0.5b-instruct-q4_k_m",
-            "heartbeat_ttl_seconds":30,"max_lifetime_seconds":600,"port":9337,"console_port":9338});
+            "heartbeat_ttl_seconds":30,"max_lifetime_seconds":600,"port":9337,"console_port":3131});
         Packet::new(
             &target,
             &config,

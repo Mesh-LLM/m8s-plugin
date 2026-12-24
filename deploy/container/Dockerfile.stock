@@ -21,4 +21,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && mkdir -p /run/sshd
 COPY --chmod=0555 vast_provision.py token_provision.py token_status.py /usr/local/lib/m8s/
 EXPOSE 2222/tcp 40100/udp
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/bin/python3", "/usr/local/lib/m8s/token_provision.py", "serve"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/bin/python3", "-I", "/usr/local/lib/m8s/token_provision.py", "serve"]

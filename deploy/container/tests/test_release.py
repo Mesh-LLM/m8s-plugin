@@ -124,6 +124,13 @@ class Release(unittest.TestCase):
     def test_repository_dockerfiles_are_pinned_and_layered(self):
         self.assertEqual(R.audit_dockerfiles(HERE), [])
 
+    def test_generic_agent_overlay_preserves_runtime_startup(self):
+        stage = (HERE / 'Dockerfile.agent').read_text().rsplit('\nFROM ', 1)[1]
+        self.assertTrue(stage.startswith('${RUNTIME_IMAGE}\n'))
+        self.assertNotRegex(stage, r'(?im)^\s*(USER|CMD|ENTRYPOINT)\s')
+        for path in ('/usr/local/bin/m8s-agent', '/usr/local/lib/m8s/vast_provision.py'):
+            self.assertIn(' ' + path + '\n', stage)
+
     def test_dockerfile_lint_catches_violations(self):
         d = self.root / 'df'
         d.mkdir()
