@@ -60,12 +60,17 @@ resources or relax that rule to make a demo proceed.
 
 ## 3. Prepare a new private plan
 
-Start from [the inert plan template](../assets/demo-plan.template.json), copied
-outside the repo. Its zero caps/dates/account ID and unknown external liability
-are deliberate refusals, not suggested values. Replace every placeholder from
+For certified Qwen3.8 27B, copy the [hardened worker plan](../assets/qwen38-plan.template.json)
+outside the repo. Keep its Linux amd64 image digest and follow the
+[Qwen3.8 prerequisites](../../../../docs/QWEN38_DEMO.md) for the GPU, disk and
+owner client. The [small fixture plan](../assets/demo-plan.template.json)
+uses a separate image with its model baked in.
+
+The zero caps/dates/account ID and unknown external liability
+are deliberate refusals, not suggested values. Fill the remaining placeholders from
 current authorization and reconciled evidence. The zero prior-spend fields must
-not overwrite existing spend or retained liabilities. The pinned image is the
-historically proven artifact; confirm it remains the intended artifact.
+not overwrite existing spend or retained liabilities. Preserve the original image digest
+for cleanup of any prior attempt.
 
 The exact versioned schema and validation live in
 `crates/m8s-cli/src/prototype/launch.rs`; budget types live under

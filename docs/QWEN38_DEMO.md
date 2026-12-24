@@ -1,19 +1,22 @@
 # Qwen3.8 27B live demo
 
-On 2026-10-23, **m8sd + m8s up/scale/status/logs/down** served the exact model
-through mesh-llm on Vast historical instance. The automatic owner-routed canary
-returned a sensible completion and the coordinator exited successfully after
-provider-confirmed destruction. Fresh full inventories contained no instances
-or volumes. See the [live proof](HISTORICAL_EVIDENCE.md) and
-[final account observation](HISTORICAL_EVIDENCE.md).
+The [certified plan](../.agents/skills/m8s-demo/assets/qwen38-plan.template.json)
+pins the hardened Linux amd64 worker from [PR #10](https://github.com/Mesh-LLM/m8s-plugin/pull/10).
+On 2026-12-24 the dedicated owner client verified its certificate and received
+a Qwen3.8-27B completion through the mesh on a Vast RTX PRO 6000 WS.
+Vast reported only `2222/tcp` and `40100/udp`. A new connection to the
+provisioning SSH port was refused after certificate delivery.
 
-> A mesh network is a distributed network where each device acts as both a host
-> and a relay, allowing data to travel along multiple paths for improved
-> connectivity and redundancy.
+The first host stopped before the worker confirmed its control listener.
+The cause is unknown. The second host reported Ubuntu 24.04 and completed
+inference. Vast confirmed removal of both instances, and the final inventory
+showed no instances or volumes. This run did not test an unauthorized third
+client or the [stock token-only workflow](V0_TOKEN_JOIN.md).
 
-This uses the real, opt-in `m8sd --vast-demo` controller. The default controller
-remains a development controller. This mode admits one bounded attempt and one
-replica; it does not implement fleet replacement or production readiness.
+The earlier [daemon demonstration](HISTORICAL_EVIDENCE.md) exercised
+`m8sd --vast-demo` with `up`, `scale`, `status`, `logs` and `down`.
+The hardened worker was qualified with one direct `m8s prototype launch`.
+Both paths require an explicit bounded plan.
 
 ## Pinned model and runtime
 
@@ -40,14 +43,18 @@ it never routes this demo through the generic `mesh` alias. The
 these values to the actual verified owner canary. The full payload was not
 independently rehashed by the operator.
 
-Use the immutable image:
+Keep the plan's Linux amd64 manifest digest. The public tag
+`ghcr.io/joabzzz/m8s-prototype:qwen38-d5ada16-hardened` also has an OCI
+index with a different digest. Use this exact reference for launch and cleanup.
 
 ```text
-ghcr.io/joabzzz/m8s-prototype@sha256:5266fe6e7e824cd4e343b084d74c9b251cdec130d12b72fbb8349f940f8048a6
+ghcr.io/joabzzz/m8s-prototype@sha256:b66520030b5c1219aed9f3f156a237ded7271f6242bb5253a94aa2a6083e0d24
 ```
 
-The [image receipt](HISTORICAL_EVIDENCE.md)
-records native source 962aeb2faabe74f5fa809b8b61eaad2f9b816e18,
+The agent and SSH provisioner were built from
+[`d5ada16`](https://github.com/Mesh-LLM/m8s-plugin/commit/d5ada16a4e97dd9b37f6addaecd580cc679fa905)
+using [Dockerfile.agent-update](../deploy/container/Dockerfile.agent-update).
+The [historical receipt](HISTORICAL_EVIDENCE.md) records native source 962aeb2faabe74f5fa809b8b61eaad2f9b816e18,
 llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db, patched revision
 6085189ee2b42cad0a296bebdab486cae3a58dbe, runtime 0.76.1 and ABI 0.1.71.
 The Mac owner uses the certified model-free client at
@@ -65,6 +72,9 @@ product integrity gate. CPU-only qualification is not GPU inference proof.
 
 ## Prerequisites and finite budget
 
+- The [worker isolation requirements](../deploy/container/README.md) include
+  Linux amd64 with Landlock ABI 4 or later and access to its system calls.
+  The worker refuses provisioning when those restrictions cannot be applied.
 - One on-demand SM120 RTX PRO 5000/6000 node, at least 48,000 MiB VRAM,
   128,000 MiB host RAM, 64 GB ephemeral disk, advertised download >=500 Mbps and
   CUDA-driver support >=12.8. A single 48 GB GPU node returned the first real
@@ -111,9 +121,11 @@ replay an uncertain CREATE, or launch overlapping rentals.
 
    Copy the [inert plan](../.agents/skills/m8s-demo/assets/qwen38-plan.template.json)
    outside Git into an owned private directory. Fill fresh dates, account,
-   unique owner/node/request IDs, owner-client path, image digest, current
+   unique owner/node/request IDs, owner-client path, current
    reconciled baseline and finite budget. Set `model` to `qwen3.8-27b`, `tier`
    to `qwen38-27b`, and `control_directory` to a fresh absolute private path.
+   Keep the supplied image digest for a fresh attempt. Preserve the original
+   image in any existing plan and its cleanup evidence.
    The attempt `directory` is separate and must not exist. Zero template caps
    and unknown liability deliberately refuse. Freeze these inputs before up.
 
