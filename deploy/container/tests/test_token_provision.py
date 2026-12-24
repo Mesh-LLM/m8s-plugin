@@ -31,6 +31,48 @@ class TokenProvisionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 target.packet(io.BytesIO(payload), mode)
 
+    def test_nebius_exec_requires_gate_and_per_process_policy(self):
+        with patch.object(target.os, 'read', return_value=b''):
+            with self.assertRaises(ValueError):
+                target.cuda_worker()
+        self.restrict_worker.assert_called_once_with(status_probe=True, cuda_task=True)
+        with patch.object(target.os, 'read', return_value=b'1'), patch.object(target.os, 'dup2'), \
+                patch.object(target.os, 'execv') as launch:
+            target.cuda_worker()
+        launch.assert_called_once_with('/opt/mesh/mesh-llm', target.command(self.config()))
+
+    def test_nebius_staged_launch_and_unused_retry_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            instance = 'computeinstance-fixture'
+            (root / 'instance-id').write_text(instance)
+            config = dict(self.config(), instance_id=instance)
+            stream = io.BytesIO(self.frame(config))
+            first, retry = MagicMock(), MagicMock()
+            for worker in (first, retry):
+                worker.stdin.closed = False
+                worker.stdin.close.side_effect = lambda w=worker: setattr(w.stdin, 'closed', True)
+            def supervise(parsed, staged):
+                self.restrict_worker.assert_called_once_with(status_probe=True)
+                self.assertEqual((root / 'join-token').read_bytes(), b'synthetic-token')
+                self.assertIs(target.activate(parsed, staged), first)
+                self.assertEqual(staged, [retry])
+            with patch.object(target.common, 'ROOT', root), \
+                    patch.object(target.os, 'geteuid', return_value=target.common.UID), \
+                    patch.dict(target.os.environ, {'SSH_ORIGINAL_COMMAND':'join-v0'}), \
+                    patch.object(target.signal, 'alarm'), patch.object(target.sys, 'stdin', Mock(buffer=stream)), \
+                    patch.object(target.subprocess, 'Popen', side_effect=[first, retry]) as spawn, \
+                    patch.object(target, 'supervise_worker', side_effect=supervise), \
+                    patch.object(target.os, 'write', return_value=1) as write, \
+                    patch.object(target, 'stop_worker') as stop:
+                target.receive(nebius=True)
+            for call in spawn.call_args_list:
+                self.assertEqual(call.args[0][-1], 'cuda-worker')
+                self.assertNotIn('synthetic-token', repr(call))
+            write.assert_called_once_with(first.stdin.fileno(), b'1')
+            stop.assert_called_once_with(retry)
+            self.assertFalse((root / 'join-token').exists())
+
     def test_token_only_travels_in_private_frame(self):
         config,token=target.packet(io.BytesIO(self.frame()))
         self.assertEqual(token,b'synthetic-token')

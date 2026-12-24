@@ -20,10 +20,25 @@ FILE = MODEL + "/Qwen3.8-27B-UD-Q4_K_M.gguf"
 ALIAS = MODEL + ":UD-Q4_K_M"
 SERVED = "local-gguf/sha256-7756e8943d5ec98b1cd76895d33d20b8c8bf7609a71540fc9b6fa512bdedd0de"
 BLOB = "322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482"
+# Docker's NVIDIA runtime injects the driver and device nodes. Select only
+# the VM's single full GPU and bind every later check to that UUID.
+GPU_SELECT = r"""gpu_uuid=$(nvidia-smi --query-gpu=uuid --format=csv,noheader)
+[[ "$gpu_uuid" =~ ^GPU-[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]
+nodes=(/dev/nvidia[0-9]*)
+[[ ${#nodes[@]} -eq 1 ]]
+minor=${nodes[0]#/dev/nvidia}
+[[ "$minor" =~ ^[0-9]+$ ]]
+if [[ ! -c /dev/nvidia-uvm ]]; then
+  nvidia-modprobe -u
+fi
+for node in /dev/nvidiactl /dev/nvidia-uvm "/dev/nvidia$minor"; do
+  [[ -c "$node" ]]
+done"""
+
 # Run in a separate process for each phase. Driver initialization before
 # Landlock must never mask an access failure after installing the policy.
-CUDA_CHECK = """import ctypes, sys
-phase = sys.argv[1]
+CUDA_CHECK = """import ctypes, os, stat, sys, uuid
+phase, expected, minor = sys.argv[1:]
 def check(stage, result):
     if result:
         print("M8S_CUDA_FAILED", phase, stage, int(result), flush=True)
@@ -31,7 +46,16 @@ def check(stage, result):
 if phase == "restricted":
     sys.path.insert(0, '/usr/local/lib/m8s')
     import vast_provision
-    vast_provision.restrict_worker(status_probe=True)
+    vast_provision.restrict_worker(status_probe=True, cuda_task=True)
+for name in ("nvidiactl", "nvidia-uvm", "nvidia" + minor):
+    try:
+        fd = os.open("/dev/" + name, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            check(name, not stat.S_ISCHR(os.fstat(fd).st_mode))
+        finally:
+            os.close(fd)
+    except OSError as error:
+        check(name, error.errno)
 try:
     cuda = ctypes.CDLL("libcuda.so.1")
 except OSError:
@@ -42,6 +66,9 @@ check("enumerate", cuda.cuDeviceGetCount(ctypes.byref(count)))
 check("single_device", count.value != 1)
 device = ctypes.c_int()
 check("device", cuda.cuDeviceGet(ctypes.byref(device), 0))
+identity = ctypes.create_string_buffer(16)
+check("uuid", cuda.cuDeviceGetUuid_v2(ctypes.byref(identity), device))
+check("wrong_device", "gpu-" + str(uuid.UUID(bytes=identity.raw)) != expected.lower())
 context = ctypes.c_void_p()
 check("context", cuda.cuDevicePrimaryCtxRetain(ctypes.byref(context), device))
 check("release", cuda.cuDevicePrimaryCtxRelease_v2(device))
@@ -255,7 +282,8 @@ trap 'echo "M8S_SETUP_FAILED {owner} line=$LINENO" >/dev/ttyS0' ERR
 systemd-run --unit=m8s-stop --on-active=18m /sbin/poweroff
 vm=$(curl -fsS --noproxy '*' --max-time 5 -H 'Metadata: true' http://metadata.nebius.internal/v1/instance-data/id)
 [[ "$vm" =~ ^computeinstance-[a-zA-Z0-9-]+$ ]]
-[[ $(nvidia-smi --query-gpu=name --format=csv,noheader) == *"{gpu}"* ]]
+{GPU_SELECT}
+[[ $(nvidia-smi -i "$gpu_uuid" --query-gpu=name --format=csv,noheader) == *"{gpu}"* ]]
 if ! command -v docker >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   timeout 120 apt-get update -qq
@@ -267,7 +295,9 @@ if ! docker info --format '{{{{json .Runtimes}}}}' | grep -q '"nvidia"'; then
   systemctl restart docker
 fi
 {delivery}
-docker run -d --name m8s --gpus all -p 2222:2222 -p 40100:40100/udp \\
+docker run -d --name m8s --runtime=nvidia --gpus "device=$gpu_uuid" \\
+  -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \\
+  -p 2222:2222 -p 40100:40100/udp \\
   -e CONTAINER_ID="$vm" -e M8S_PROVISION_SSH_KEY='{pub}' {image} serve-nebius
 for attempt in {{1..60}}; do
   host=$(docker logs m8s 2>/dev/null | grep -m1 '^M8S_PROVISION_HOST_KEY_V1 ' || true)
@@ -282,7 +312,7 @@ for phase in baseline restricted; do
   timeout 30 docker exec -i --user 65532:65532 m8s /usr/bin/env -i \\
     PATH=/usr/local/nvidia/bin:/usr/bin:/bin HOME=/var/lib/m8s TMPDIR=/var/lib/m8s \\
     LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/nvidia/lib \\
-    /usr/bin/python3 -I - "$phase" <<'POLICY' >/dev/ttyS0
+    /usr/bin/python3 -I - "$phase" "$gpu_uuid" "$minor" <<'POLICY' >/dev/ttyS0
 {CUDA_CHECK}
 POLICY
 done
@@ -299,7 +329,7 @@ PROBE
       echo "M8S_GPU {owner} $vm {image} resident $proof" >/dev/ttyS0
       exit 0
     fi
-  done < <(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits | tr -d ',')
+  done < <(nvidia-smi -i "$gpu_uuid" --query-compute-apps=pid,used_memory --format=csv,noheader,nounits | tr -d ',')
   sleep 2
 done
 """

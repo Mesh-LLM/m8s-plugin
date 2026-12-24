@@ -343,7 +343,15 @@ def tcp_permissions(port_range, *, status_probe=False, nebius_native=False):
         yield port, BIND_TCP | CONNECT_TCP
 
 
-def restrict_worker(*, status_probe=False, nebius_native=False):
+def restrict_worker(*, status_probe=False, nebius_native=False, cuda_task=False):
+    require(sys.platform == 'linux' and os.uname().machine == 'x86_64')
+    _install_policy(status_probe=status_probe, nebius_native=nebius_native, cuda_task=cuda_task)
+
+
+def _install_policy(*, status_probe=False, nebius_native=False, cuda_task=False):
+    # Linux x86_64 and arm64 use the same Landlock syscall numbers. The
+    # portable isolation fixture exercises this on either native kernel.
+    require(sys.platform == 'linux' and os.uname().machine in ('x86_64', 'aarch64'))
     require(os.geteuid() == UID and os.getegid() == GID)
     require(set(os.getgroups()) <= {GID})
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
@@ -352,15 +360,18 @@ def restrict_worker(*, status_probe=False, nebius_native=False):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     PR_SET_NO_NEW_PRIVS = 38
     require(LIBC.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0)
-    require(sys.platform == 'linux' and os.uname().machine == 'x86_64')
     require(landlock(CREATE_RULESET, None, 0, 1) >= 4)
     attrs = struct.pack('=QQ', FS_MUTATIONS, BIND_TCP | CONNECT_TCP)
     rules = landlock(CREATE_RULESET, attrs, len(attrs), 0)
     try:
         # The cache, configuration and node state live in the private home.
         # Allow GPU device I/O but no device creation, and POSIX shared memory.
-        for path, rights in [(ROOT, WORK_WRITES), ('/dev', WRITE_FILE),
-                             ('/dev/shm', WORK_WRITES)]:
+        paths = [(ROOT, WORK_WRITES), ('/dev', WRITE_FILE), ('/dev/shm', WORK_WRITES)]
+        if cuda_task:
+            # CUDA names helper threads via /proc/self/task/<tid>/comm. Bind
+            # to this exact process before exec, never to /proc or its parent.
+            paths.append(('/proc/self/task', WRITE_FILE | TRUNCATE))
+        for path, rights in paths:
             fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 landlock(ADD_RULE, rules, RULE_PATH_BENEATH, struct.pack('=Qi', rights, fd), 0)

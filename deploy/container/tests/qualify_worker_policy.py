@@ -23,6 +23,33 @@ def denied(call):
     raise RuntimeError('worker policy allowed forbidden operation')
 
 
+def thread_name_check(allowed):
+    # CUDA starts a helper thread after exec and writes its name via procfs.
+    import threading
+    ready = threading.Event()
+    finish = threading.Event()
+    def wait():
+        ready.set()
+        finish.wait(10)
+    thread = threading.Thread(target=wait)
+    thread.start()
+    try:
+        check(ready.wait(5))
+        name = Path(f'/proc/self/task/{thread.native_id}/comm')
+        if allowed:
+            name.write_text('cuda-test')
+            check(name.read_text().strip() == 'cuda-test')
+        else:
+            denied(lambda: name.write_text('blocked'))
+        denied(lambda: Path('/proc/self/comm').write_text('blocked'))
+        denied(lambda: Path('/tmp/outside-worker').write_text('blocked'))
+        parent = os.getppid()
+        denied(lambda: os.open(f'/proc/{parent}/task/{parent}/comm', os.O_WRONLY))
+    finally:
+        finish.set()
+        thread.join()
+
+
 def main():
     policy = runpy.run_path('/usr/local/lib/m8s/vast_provision.py')
     root = policy['ROOT']
@@ -39,7 +66,13 @@ def main():
         target.listen(1)
         with socket.create_connection(target.getsockname(), timeout=2):
             target.accept()[0].close()
-        policy['restrict_worker']()
+        if '--cuda-task' in sys.argv:
+            # Keep a separate same-UID parent alive to check process scoping.
+            for mode in ('default', 'cuda'):
+                child = subprocess.run([sys.executable, '-I', '-B', __file__, '--install', mode], timeout=20)
+                check(child.returncode == 0)
+                print('Verified thread naming after exec under', mode, 'policy')
+        policy['_install_policy']()
         check(resource.getrlimit(resource.RLIMIT_CORE) == (0, 0))
         check(policy['LIBC'].prctl(39, 0, 0, 0, 0) == 1)  # PR_GET_NO_NEW_PRIVS
         denied(lambda: outside.write_text('after'))
@@ -64,4 +97,11 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if '--install' in sys.argv:
+        policy = runpy.run_path('/usr/local/lib/m8s/vast_provision.py')
+        policy['_install_policy'](status_probe=True, cuda_task=sys.argv[-1] == 'cuda')
+        os.execv(sys.executable, [sys.executable, '-I', '-B', __file__, '--thread-name', sys.argv[-1]])
+    elif '--thread-name' in sys.argv:
+        thread_name_check(sys.argv[-1] == "cuda")
+    else:
+        main()

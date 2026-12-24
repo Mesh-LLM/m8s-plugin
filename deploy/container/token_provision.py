@@ -5,6 +5,7 @@ Only used by the stock worker image. A join token is delivered over host-key-pin
 SSH stdin and written once to a private file. Output is a bounded public status;
 Mesh stdout/stderr are suppressed because they may contain an invite.
 """
+from contextlib import ExitStack
 import json
 import os
 import re
@@ -59,8 +60,10 @@ def command(config):
             '--console', '3131', '--no-draft', '--ctx-size', '4096', '--parallel', '1', '--bind-ip', '0.0.0.0', '--bind-port', '40100']
 
 
-def start_worker(config):
-    return subprocess.Popen(command(config), stdin=subprocess.DEVNULL,
+def start_worker(config, *, staged=False):
+    argv = (['/usr/bin/python3', '-I', __file__, 'cuda-worker']
+            if staged else command(config))
+    return subprocess.Popen(argv, stdin=subprocess.PIPE if staged else subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True,
                                  env={'PATH': '/usr/local/nvidia/bin:/usr/bin:/bin',
@@ -95,6 +98,36 @@ def stop_worker(child):
         child.wait()
 
 
+def cuda_worker():
+    # The fixed model and command match packet()'s only accepted model.
+    # No invite is ever sent through this pipe. EOF cancels a pending start.
+    common.restrict_worker(status_probe=True, cuda_task=True)
+    common.require(os.read(0, 1) == b'1')
+    with open(os.devnull, 'rb') as null:
+        os.dup2(null.fileno(), 0)
+    argv = command({'model': common.QWEN38_MODEL_REF})
+    os.execv(argv[0], argv)
+
+
+def discard_pending(pending):
+    if pending.stdin and not pending.stdin.closed:
+        pending.stdin.close()
+        stop_worker(pending)
+
+
+def activate(config, staged):
+    if staged is None:
+        return start_worker(config)
+    child = staged.pop(0)
+    try:
+        common.require(os.write(child.stdin.fileno(), b'1') == 1)
+        child.stdin.close()
+        return child
+    except BaseException:
+        stop_worker(child)
+        raise
+
+
 def recoverable_download(status):
     metrics = token_status.runtime_metrics(status)
     return (metrics.get('runtime_error_download') is True
@@ -118,13 +151,27 @@ def receive(nebius=False):
     common.sync_directory(common.ROOT)
     config, token = packet(sys.stdin.buffer, nebius)
     common.require(str(config['instance_id']) == (common.ROOT / 'instance-id').read_text())
-    # The supervisor polls the local console and passes the restrictions to
-    # every native worker, including a replacement after a download failure.
-    common.restrict_worker(status_probe=True)
-    common.write_new(common.ROOT / 'join-token', token)
-    del token
-    common.sync_directory(common.ROOT)
-    signal.alarm(0)
+    with ExitStack() as cleanup:
+        staged = None
+        if nebius:
+            # Landlock rules are inherited and cannot be widened. Prepare
+            # the initial exec and the single possible download retry before
+            # restricting the supervisor. Each waiter installs its own policy.
+            staged = []
+            for _ in range(2):
+                pending = start_worker(config, staged=True)
+                cleanup.callback(discard_pending, pending)
+                staged.append(pending)
+        common.restrict_worker(status_probe=True)
+        common.write_new(common.ROOT / 'join-token', token)
+        del token
+        cleanup.callback((common.ROOT / 'join-token').unlink, missing_ok=True)
+        common.sync_directory(common.ROOT)
+        signal.alarm(0)
+        supervise_worker(config, staged)
+
+
+def supervise_worker(config, staged):
     started = time.monotonic()
     deadline = started + config['lifetime_seconds']
     observed = started
@@ -139,7 +186,7 @@ def receive(nebius=False):
     announced_node = None
     download_restarts = 0
     try:
-        child = start_worker(config)
+        child = activate(config, staged)
         token_status.snapshot(common.ROOT, 'starting', 0, child)
         while child.poll() is None:
             observed = time.monotonic()
@@ -182,7 +229,7 @@ def receive(nebius=False):
                     child = None
                     if time.monotonic() >= deadline:
                         break
-                    child = start_worker(config)
+                    child = activate(config, staged)
 
             time.sleep(0.25)
     finally:
@@ -200,9 +247,11 @@ def receive(nebius=False):
 
 if __name__ == '__main__':
     try:
-        common.require(len(sys.argv) == 2 and sys.argv[1] in ('serve', 'receive', 'serve-nebius', 'receive-nebius'))
+        common.require(len(sys.argv) == 2 and sys.argv[1] in ('serve', 'receive', 'serve-nebius', 'receive-nebius', 'cuda-worker'))
         action, _, provider = sys.argv[1].partition('-')
-        if action == 'serve':
+        if action == 'cuda':
+            cuda_worker()
+        elif action == 'serve':
             common.serve(stock=True, nebius=provider == 'nebius')
         else:
             receive(nebius=provider == 'nebius')

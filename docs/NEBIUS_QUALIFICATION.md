@@ -95,13 +95,42 @@ Including disk costs gives about $0.24 for this attempt, or $0.32 counting
 the full 634-second window plus one rounding second. Cumulative estimates
 are $0.76 and $2.21 respectively. Actual settled charges remain unknown.
 
+## Exact GPU mount and CUDA isolation
+
+A seventh attempt on the same hardened image selected the sole UK South 2
+RTX PRO 6000 by UUID. The launcher checked the host's GPU, control and UVM
+device nodes and passed the UUID to Docker's NVIDIA runtime. As UID 65532,
+the container opened all three devices for read and write, verified the
+same CUDA UUID, and retained and released a primary context. The serial
+markers were `M8S_CUDA_OK baseline` and `M8S_CUDA_FAILED restricted init 304`.
+The mount worked. The restricted process failed at CUDA initialization
+before receiving any mesh invitation. The reaper removed the VM, managed
+disk and both IPs. Deletion completed at 18:20:21 UTC and the follow-up
+scan at 18:20:37 UTC found all three projects empty.
+
+This attempt reserved $1.25 and had 336 seconds between successful CREATE
+and DELETE submission. Including storage, this estimates $0.17 or $0.21
+over the entire 425-second window. Seven attempts reserved $12.50, with
+cumulative estimates of $0.93 and $2.43. Settled billing is unconfirmed.
+
+### Worker policy revision
+
+CUDA can write thread names under `/proc/self/task/<tid>/comm` during
+initialization, as described in [NVIDIA's issue tracker](https://github.com/NVIDIA/NemoClaw/issues/4016).
+The serial code alone does not identify the denied operation. The updated
+Nebius worker allows file writes and truncation within its own task tree.
+This covers more than the individual thread name files. The rule stays
+bound to the process that installs it. A native Linux arm64 Landlock test
+reproduced the prior denial and verified thread naming after exec under the
+new rule. Writes to the parent process, ordinary files outside the worker
+home and disallowed TCP operations remained blocked.
+
 ## Remaining gates
 
-The next guest startup checks CUDA initialization, single-device enumeration
-and primary context creation in separate processes before and after applying
-the worker policy. This change has synthetic coverage only. Run it under
-fresh authorization to isolate the failure, then require the complete
-GPU and model proof on the hardened image. Keep isolation enforced.
+The local six-layer export has config SHA-256
+`fbdb578bbe71d4872119a5ea5cbd0d9762737e69a3fa291f901946969aa0eae6`.
+Verify the revised policy on a real GPU. Keep the matching device UUID,
+GPU residency, model digest and owner completion gates in place.
 
 The workflow performs one canary and tears down immediately. Interactive
 bookings and certified admission remain open. The experimental native agent

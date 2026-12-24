@@ -177,7 +177,16 @@ requests destruction immediately after the canary or on failure, then
 requires all three inventories empty. Retire the disposable owner mesh
 after use. Deleting a local token file does not revoke an invite.
 
-Use a native Linux amd64 host with Landlock ABI 4 or later. Before publishing
+Use a native Linux amd64 host with Landlock ABI 4 or later. The launcher
+requires one full GPU, checks its UUID and device nodes and requests that
+exact GPU through Docker's NVIDIA runtime. Both container probes open the
+control, UVM and GPU device files and compare CUDA's UUID with the host.
+The worker and its one optional download retry each install Landlock before
+exec. Only the active process receives the one-byte startup signal. The
+worker's own task directory has write and truncate permission for CUDA
+thread naming. The supervisor retains the default policy.
+
+Before publishing
 the SSH pin, the guest checks CUDA under UID and GID 65532 in two separate
 processes, first without and then with the worker policy. Both must initialize
 the driver, find exactly one device and acquire and release a primary context.

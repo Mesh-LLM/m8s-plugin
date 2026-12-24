@@ -74,6 +74,7 @@ class StockTests(unittest.TestCase):
     def test_cuda_check_requires_restricted_context_before_delivery(self):
         import sys
         policy = Mock()
+        gpu = "GPU-00000000-0000-0000-0000-000000000000"
         for count, init, retain, release, success in [
                 (1, 0, 0, 0, True), (0, 0, 0, 0, False), (2, 0, 0, 0, False),
                 (1, 100, 0, 0, False), (1, 0, 999, 0, False), (1, 0, 0, 1, False)]:
@@ -84,10 +85,12 @@ class StockTests(unittest.TestCase):
                 return 0
             driver.cuDeviceGetCount.side_effect = enumerate_devices
             driver.cuDeviceGet.return_value = 0
+            driver.cuDeviceGetUuid_v2.return_value = 0
             driver.cuDevicePrimaryCtxRetain.return_value = retain
             driver.cuDevicePrimaryCtxRelease_v2.return_value = release
             policy.reset_mock()
-            with patch.object(sys, "argv", ["-", "restricted"]), patch.object(sys, "path", sys.path[:]), \
+            with patch.object(sys, "argv", ["-", "restricted", gpu, "0"]), patch.object(sys, "path", sys.path[:]), \
+                    patch("os.open", return_value=42), patch("os.close"), patch("os.fstat", return_value=Mock(st_mode=0o20666)), \
                     patch.dict(sys.modules, vast_provision=policy), patch("ctypes.CDLL", return_value=driver), \
                     patch("builtins.print"):
                 if success:
@@ -95,9 +98,32 @@ class StockTests(unittest.TestCase):
                 else:
                     with self.assertRaises(SystemExit):
                         exec(stock.CUDA_CHECK, {})
-            policy.restrict_worker.assert_called_once_with(status_probe=True)
+            policy.restrict_worker.assert_called_once_with(status_probe=True, cuda_task=True)
             self.assertEqual(driver.cuDevicePrimaryCtxRelease_v2.called,
                              count == 1 and init == 0 and retain == 0)
+
+    def test_gpu_mount_selection_and_identity(self):
+        import sys
+        gpu = "GPU-01234567-89ab-cdef-0123-456789abcdef"
+        for output, ok in [(gpu, True), ("", False), (gpu + "\n" + gpu, False), ("GPU-123", False)]:
+            command = 'set -eu\nnvidia-smi() { echo "$1" >/dev/null; echo "$OUTPUT"; }\n'
+            result = subprocess.run(["/bin/bash", "-c", command + stock.GPU_SELECT.split("nodes=")[0]],
+                                    env={"OUTPUT": output})
+            self.assertEqual(result.returncode == 0, ok)
+        for denied in [True, False]:
+            driver = Mock()
+            driver.cuInit.return_value = 0
+            driver.cuDeviceGetCount.side_effect = lambda ptr: setattr(ptr._obj, "value", 1) or 0
+            driver.cuDeviceGet.return_value = 0
+            driver.cuDeviceGetUuid_v2.return_value = 0
+            with patch.object(sys, "argv", ["-", "baseline", gpu, "0"]), \
+                    patch("os.open", side_effect=PermissionError(13, "denied") if denied else None, return_value=42), \
+                    patch("os.close"), patch("os.fstat", return_value=Mock(st_mode=0o20666)), \
+                    patch("ctypes.CDLL", return_value=driver), patch("builtins.print") as log:
+                with self.assertRaises(SystemExit):
+                    exec(stock.CUDA_CHECK, {})
+                self.assertEqual(log.call_args.args[2], "nvidiactl" if denied else "wrong_device")
+            driver.cuDevicePrimaryCtxRetain.assert_not_called()
 
     def test_cloud_contains_only_public_material(self):
         def generate(args, **kwargs):
@@ -108,6 +134,9 @@ class StockTests(unittest.TestCase):
         subprocess.run(["/bin/bash", "-n"], input=script.encode(), check=True)
         self.assertLess(script.index("--user 65532:65532"), script.index("restrict_worker("))
         self.assertLess(script.index("restrict_worker("), script.index("echo \"M8S_STOCK"))
+        self.assertIn('--runtime=nvidia --gpus "device=$gpu_uuid"', script)
+        self.assertNotIn("--gpus all", script)
+        self.assertIn('nvidia-smi -i "$gpu_uuid" --query-compute-apps', script)
         for forbidden in ["private.pem", "sensitive", "CONTAINER_API_KEY", "join_file", "access_token"]:
             self.assertNotIn(forbidden, cloud)
         for required in [self.image, self.key, "serve-nebius", "40100/udp", "2222:2222", "poweroff"]:
