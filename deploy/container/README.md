@@ -11,10 +11,13 @@ explains the earlier certified private-fork demonstrations. They are not v0 proo
 
 The launcher checks the running instance's port map before provisioning and
 again after pinning the SSH host key. Only TCP 2222 and UDP 40100 are allowed.
-The launcher records the owned instance ID before checking network admission.
-An extra mapping, even a null entry, blocks provisioning. Cleanup uses the
-recorded ID and finalizes removal only after the provider confirms absence.
-Unknown final billing retains its reservation.
+After a positive observation the launcher records the owned instance ID
+before permitting network access. An extra mapping, even a null entry,
+blocks provisioning and preserves the ID for cleanup. If a required mapping
+is missing or malformed without an extra entry, the launcher retries the
+initial observation until its deadline. Without a positive observation it
+records no ID and retains the independent watchdog and reservation. Removal
+requires provider-confirmed absence. Unknown billing retains its reservation.
 
 Both images require Linux amd64, Landlock ABI 4 or later, access to the
 Landlock system calls and an ephemeral port range starting at 16384 or higher.
@@ -46,8 +49,15 @@ It checks the container's IPv4 and IPv6 TCP tables under `/proc/self/net`
 before bootstrap and every second during supervision. Any non-loopback listener,
 a listener on 2222, or an unreadable or malformed table triggers shutdown and
 cleanup. This cannot prevent brief exposure between checks. Rebuild the agent
-and provisioner together. `Dockerfile.vast` requires the immutable digest of
-a matching agent overlay as `AGENT_IMAGE`.
+and provisioner together.
+
+`Dockerfile.agent` updates both files and preserves the base image's user and
+startup command. Deploy that overlay directly only on a qualified Vast base
+that already starts the root broker with OpenSSH and the m8s account. A
+non-SSH base such as `Dockerfile.source` remains a non-SSH runtime. For CPU
+packaging, pass the overlay's immutable digest as `AGENT_IMAGE` to
+`Dockerfile.vast`, which supplies the SSH runtime. The pinned Qwen recipe
+`Dockerfile.agent-update` checks broker prerequisites at build time.
 
 **Limits.** Mapped ports remain reachable at the network layer. TCP rules
 filter port numbers across destinations. They do not filter hostnames, IP
