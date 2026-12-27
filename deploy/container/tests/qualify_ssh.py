@@ -69,16 +69,20 @@ def pinned_client(root, host, test_refusals):
 
 
 @contextmanager
-def provision_server(*, test_refusals=False, stock=False):
+def provision_server(*, test_refusals=False, stock=False, nebius=False):
     check(os.geteuid() == 0 and not HOME.exists())
     with tempfile.TemporaryDirectory(prefix='m8s-ssh-fixture-') as temp:
         root = Path(temp)
         key = generate_key(root / 'client')
         script = 'token_provision.py' if stock else 'vast_provision.py'
+        env = dict(ENV, M8S_PROVISION_SSH_KEY=key,
+                   CONTAINER_ID='computeinstance-fixture' if nebius else '42')
+        if not nebius:
+            env['CONTAINER_API_KEY'] = 'synthetic-not-a-provider-credential'
         server = subprocess.Popen(
-            ['/usr/bin/python3', '-I', '/usr/local/lib/m8s/' + script, 'serve'],
-            env=dict(ENV, M8S_PROVISION_SSH_KEY=key, CONTAINER_ID='42',
-                     CONTAINER_API_KEY='synthetic-not-a-provider-credential'),
+            ['/usr/bin/python3', '-I', '/usr/local/lib/m8s/' + script,
+             'serve-nebius' if nebius else 'serve'],
+            env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True)
         try:
             host = wait_for_server(server)

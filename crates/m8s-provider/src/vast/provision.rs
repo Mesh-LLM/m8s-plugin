@@ -1,14 +1,16 @@
 //! Restricted owner-to-node SSH provisioning. TLS bootstrap still separately
 //! authenticates the owner/node and consumes the nonce before native startup.
 use super::provision_protocol::{API_PORT, CONSOLE_PORT, CONTROL_BIND};
+#[cfg(feature = "vast-launch-https")]
 use crate::vast::readonly::{access::NodeAccess, provisioning_log::HostPublicKey};
 use crate::{Error, Result};
 use m8s_secrets::SecretValue;
 use serde_json::Value;
+#[cfg(feature = "vast-launch-https")]
+use std::num::NonZeroU64;
 use std::{
     fs::{File, OpenOptions},
     io::Write,
-    num::NonZeroU64,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     process::Stdio,
@@ -19,6 +21,7 @@ use tokio::{
     process::{Child, Command},
 };
 
+#[cfg(feature = "vast-launch-https")]
 const MAGIC: &[u8] = b"M8S-PROVISION-V1\n";
 const FIELDS: &[&str] = &[
     "schema",
@@ -45,77 +48,30 @@ pub use super::provision_protocol::{FLINT_MODEL_REF, QWEN38_MODEL_REF};
 
 /// One-use secret frame. Only public configuration is encoded as JSON; the
 /// nonce and node key are appended in the receiver's fixed raw wire format.
+#[cfg(feature = "vast-launch-https")]
 pub struct ProvisionPacket {
     frame: SecretValue,
     instance: NonZeroU64,
     image: String,
     command: &'static str,
 }
+#[cfg(feature = "vast-launch-https")]
 impl ProvisionPacket {
     pub fn new(config: &Value, nonce: SecretValue, node_key: SecretValue) -> Result<Self> {
-        let object = config.as_object().ok_or(Error::Invalid)?;
         let instance = config
             .get("instance_id")
             .and_then(Value::as_u64)
             .and_then(NonZeroU64::new)
             .ok_or(Error::Invalid)?;
-        let image = config
-            .get("image_sha256")
-            .and_then(Value::as_str)
-            .ok_or(Error::Invalid)?;
-        if object.len() != FIELDS.len()
-            || FIELDS.iter().any(|name| !object.contains_key(*name))
-            || config["schema"] != "m8s.vast-node/v1"
-            || config["container_id"] != instance.to_string()
-            || config["bind_address"] != CONTROL_BIND
-            || config["port"] != API_PORT
-            || config["console_port"] != CONSOLE_PORT
-            || config["program"] != "/opt/mesh/mesh-llm"
-            || !(matches!(
-                (config["model"].as_str(), config["gguf"].as_str()),
-                (
-                    Some("qwen2.5-0.5b-instruct-q4_k_m"),
-                    Some("/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
-                )
-            ) || ([FLINT_MODEL_REF, QWEN38_MODEL_REF]
-                .iter()
-                .any(|model| config["model"] == *model)
-                && config["gguf"].is_null()))
-            || config["material_root"] != "/var/lib/m8s/material"
-            || nonce.expose().len() != 32
-            || node_key.expose().len() != 32
-        {
-            return Err(Error::Invalid);
-        }
-        for name in [
-            "image_sha256",
-            "owner_endpoint",
-            "owner_signing_key",
-            "mesh_owner_id",
-        ] {
-            let text = config[name].as_str().ok_or(Error::Invalid)?;
-            if text.len() != 64
-                || !text
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return Err(Error::Invalid);
-            }
-        }
-        let public = serde_json::to_vec(config).map_err(|_| Error::Invalid)?;
-        if public.is_empty() || public.len() > 8192 {
-            return Err(Error::Invalid);
-        }
-        // Reserve the exact final length BEFORE appending any secret bytes.
-        let mut frame = Vec::with_capacity(MAGIC.len() + 4 + public.len() + 32 + 64);
-        frame.extend_from_slice(MAGIC);
-        frame.extend_from_slice(&(public.len() as u32).to_be_bytes());
-        frame.extend_from_slice(&public);
-        frame.extend_from_slice(nonce.expose());
-        for byte in node_key.expose() {
-            frame.push(b"0123456789abcdef"[(byte >> 4) as usize]);
-            frame.push(b"0123456789abcdef"[(byte & 15) as usize]);
-        }
+        let (frame, image) = encode(
+            config,
+            &nonce,
+            &node_key,
+            &instance.to_string(),
+            "m8s.vast-node/v1",
+            MAGIC,
+            0,
+        )?;
         Ok(Self {
             frame: SecretValue::new(frame),
             instance,
@@ -175,6 +131,76 @@ impl ProvisionPacket {
     }
 }
 
+pub(crate) fn encode<'a>(
+    config: &'a Value,
+    nonce: &SecretValue,
+    node_key: &SecretValue,
+    instance: &str,
+    schema: &str,
+    magic: &[u8],
+    suffix_len: usize,
+) -> Result<(Vec<u8>, &'a str)> {
+    let object = config.as_object().ok_or(Error::Invalid)?;
+    let image = config
+        .get("image_sha256")
+        .and_then(Value::as_str)
+        .ok_or(Error::Invalid)?;
+    if object.len() != FIELDS.len()
+        || FIELDS.iter().any(|name| !object.contains_key(*name))
+        || config["schema"] != schema
+        || config["container_id"] != instance
+        || config["bind_address"] != CONTROL_BIND
+        || config["port"] != API_PORT
+        || config["console_port"] != CONSOLE_PORT
+        || config["program"] != "/opt/mesh/mesh-llm"
+        || !(matches!(
+            (config["model"].as_str(), config["gguf"].as_str()),
+            (
+                Some("qwen2.5-0.5b-instruct-q4_k_m"),
+                Some("/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
+            )
+        ) || ([FLINT_MODEL_REF, QWEN38_MODEL_REF]
+            .iter()
+            .any(|model| config["model"] == *model)
+            && config["gguf"].is_null()))
+        || config["material_root"] != "/var/lib/m8s/material"
+        || nonce.expose().len() != 32
+        || node_key.expose().len() != 32
+    {
+        return Err(Error::Invalid);
+    }
+    for name in [
+        "image_sha256",
+        "owner_endpoint",
+        "owner_signing_key",
+        "mesh_owner_id",
+    ] {
+        let text = config[name].as_str().ok_or(Error::Invalid)?;
+        if text.len() != 64
+            || !text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    let public = serde_json::to_vec(config).map_err(|_| Error::Invalid)?;
+    if public.is_empty() || public.len() > 8192 {
+        return Err(Error::Invalid);
+    }
+    // Reserve the exact final length BEFORE appending any secret bytes.
+    let mut frame = Vec::with_capacity(magic.len() + 4 + public.len() + 32 + 64 + suffix_len);
+    frame.extend_from_slice(magic);
+    frame.extend_from_slice(&(public.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&public);
+    frame.extend_from_slice(nonce.expose());
+    for byte in node_key.expose() {
+        frame.push(b"0123456789abcdef"[(byte >> 4) as usize]);
+        frame.push(b"0123456789abcdef"[(byte & 15) as usize]);
+    }
+    Ok((frame, image))
+}
+
 /// Retains the SSH child during bootstrap/model work. Dropping it kills only
 /// this client process; independently owned provider cleanup remains mandatory.
 /// A returned session is NOT an authentication, bootstrap, or Ready receipt.
@@ -184,6 +210,7 @@ pub struct ProvisioningSession {
 
 /// Read bounded observations using the same pinned endpoint and restricted key.
 /// This is not an admission, model-readiness, ownership or cleanup receipt.
+#[cfg(feature = "vast-launch-https")]
 pub async fn token_status(
     access: &NodeAccess,
     host: &HostPublicKey,
@@ -261,6 +288,7 @@ pub async fn token_status(
     result
 }
 
+#[cfg(feature = "vast-launch-https")]
 fn project_token_status(value: &Value) -> Result<Value> {
     let phase = value["phase"]
         .as_str()
@@ -333,6 +361,7 @@ fn project_token_status(value: &Value) -> Result<Value> {
 }
 
 impl ProvisioningSession {
+    #[cfg(feature = "vast-launch-https")]
     pub async fn start(
         access: &NodeAccess,
         host: &HostPublicKey,
@@ -346,6 +375,25 @@ impl ProvisioningSession {
         {
             return Err(Error::Invalid);
         }
+        Self::start_pinned(
+            access.ssh_address(),
+            host.as_openssh(),
+            root,
+            identity_file,
+            packet.frame,
+            packet.command == "join-v0",
+        )
+        .await
+    }
+
+    pub(crate) async fn start_pinned(
+        address: std::net::SocketAddr,
+        host_key: &str,
+        root: &Path,
+        identity_file: &Path,
+        frame: SecretValue,
+        token_join: bool,
+    ) -> Result<Self> {
         let directory = private_directory(root)?;
         if !literal_path(identity_file)
             || identity_file.parent() != Some(root)
@@ -368,20 +416,13 @@ impl ProvisioningSession {
             .open(&known)
             .map_err(|_| Error::Invalid)?;
         private_file(&file)?;
-        let address = access.ssh_address();
-        writeln!(
-            file,
-            "[{}]:{} {}",
-            address.ip(),
-            address.port(),
-            host.as_openssh()
-        )
-        .map_err(|_| Error::Unavailable)?;
+        writeln!(file, "[{}]:{} {}", address.ip(), address.port(), host_key)
+            .map_err(|_| Error::Unavailable)?;
         file.sync_all().map_err(|_| Error::Unavailable)?;
         directory.sync_all().map_err(|_| Error::Unavailable)?;
         let mut command = ssh_command(root, identity_file, &known, address);
         // Only these internally constructed packet types can select a remote command.
-        if packet.command == "join-v0" {
+        if token_join {
             command = token_ssh_command(root, identity_file, &known, address);
         }
         let mut child = command.spawn().map_err(|_| Error::Unavailable)?;
@@ -422,7 +463,7 @@ impl ProvisioningSession {
         let mut input = session.child.stdin.take().ok_or(Error::Unavailable)?;
         tokio::time::timeout(Duration::from_secs(20), async {
             input
-                .write_all(packet.frame.expose())
+                .write_all(frame.expose())
                 .await
                 .map_err(|_| Error::Unavailable)?;
             input.shutdown().await.map_err(|_| Error::Unavailable)
@@ -631,7 +672,7 @@ fn native_label(line: &[u8]) -> Option<&'static str> {
     .find(|v| label == v.as_bytes())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vast-launch-https"))]
 mod tests;
 
 #[cfg(test)]
@@ -662,7 +703,7 @@ mod readiness_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vast-launch-https"))]
 mod token_packet_tests {
     use super::*;
     use serde_json::json;

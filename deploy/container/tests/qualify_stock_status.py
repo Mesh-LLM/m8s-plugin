@@ -4,19 +4,22 @@ from pathlib import Path
 import runpy
 import struct
 import subprocess
+import sys
 
 from qualify_ssh import ENV, HOME, check, provision_server
 
 
 def main():
+    nebius = sys.argv[1:] == ['--nebius']
+    instance = 'computeinstance-fixture' if nebius else 42
     model = runpy.run_path('/usr/local/lib/m8s/vast_provision.py')['QWEN38_MODEL_REF']
-    config = json.dumps(dict(schema='m8s.token-join/v0', instance_id=42,
+    config = json.dumps(dict(schema='m8s.token-join/v0', instance_id=instance,
                              image_sha256='a' * 64, mesh_id='b' * 32,
                              model=model, lifetime_seconds=3)).encode('ascii')
     token = b'synthetic-invalid-invite'
     frame = (b'M8S-TOKEN-JOIN-V0\n' + struct.pack('>I', len(config)) + config
              + struct.pack('>I', len(token)) + token)
-    with provision_server(stock=True, test_refusals=True) as (server, args):
+    with provision_server(stock=True, test_refusals=True, nebius=nebius) as (server, args):
         def ssh(command, data=b''):
             result = subprocess.run([*args[:-1], command], input=data, env=ENV,
                                     capture_output=True, timeout=10)

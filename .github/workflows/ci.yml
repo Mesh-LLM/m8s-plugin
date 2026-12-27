@@ -64,7 +64,10 @@ jobs:
       - name: Lint Dockerfile pins and layering
         run: python3 -B deploy/container/release.py audit --dockerfiles deploy/container
 
-      - name: Test Vast isolation in disposable offline containers
+      - name: Test Nebius smoke safety without credentials
+        run: python3 -B -m unittest discover -s tools/nebius-smoke -v
+
+      - name: Test Vast and Nebius isolation in disposable offline containers
         run: ./scripts/test-vast-isolation
 
       - name: Run mock demo

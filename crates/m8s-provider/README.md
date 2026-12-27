@@ -2,10 +2,16 @@
 
 `m8s_provider::{Provider, LaunchSpec, Error, Result}` owns the synchronous provider
 contract. `mock::Mock` retains deterministic faults and optional persistent state;
-`vast` exposes the existing fixture mapper. Defaults enable no heavy dependencies.
+`vast` exposes the existing fixture mapper; `nebius` adds catalog/quota mapping and
+fixture lifecycle reconciliation ([contract and API evidence](NEBIUS.md)). Defaults enable no heavy dependencies.
 
 | Feature | Capability |
 | --- | --- |
+| `nebius-node` | Experimental native node with exact-VM teardown |
+| `nebius-provision` | One-shot credential delivery over host-key-pinned SSH |
+| `nebius-scoped-destroy-https` | Matching VM identity and label checks before deletion |
+| `nebius-runner` | Unix operator preflight and one paid B300 smoke with detached cleanup |
+| `nebius-readonly-https` | Explicit Nebius REST reads (catalog/platforms/quotas/inventory); no mutations |
 | `local` | Synthetic development processes and recovery; [contract](src/local/README.md) |
 | `vast-readonly-https` | Explicit read-only HTTPS transport; [contract](src/vast/README.md) |
 | `vast-scoped-destroy-https` | Exact-resource cleanup and independent absence lookup |

@@ -1,5 +1,6 @@
 //! Exact owned instance networking observation, never Ready or inference proof.
 use super::*;
+use crate::public_ipv4;
 use recovery::{RecoveryCandidate, RecoveryIntent};
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -105,21 +106,6 @@ impl<S: FnMut() -> Result<SecretValue>> OwnedAccessHttps<S> {
     }
 }
 
-fn public_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    // Do not let provider data turn provisioning into local/private-network SSH.
-    !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_multicast()
-        && !ip.is_broadcast()
-        && !ip.is_documentation()
-        && a != 0
-        && a < 224
-        && !(a == 100 && (64..=127).contains(&b))
-        && !(a == 198 && (b == 18 || b == 19))
-        && !(a == 192 && b == 0)
-}
 fn mapped_port(ports: &serde_json::Map<String, Value>, name: &str) -> Result<u16> {
     let mappings = ports
         .get(name)

@@ -1,5 +1,6 @@
 //! Shared v0 operation boundary used by Mesh MCP and the desktop's local adapter.
 //! Requests cannot select executables, credential paths, tokens, or launch policy.
+mod nebius;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -96,7 +97,7 @@ impl Config {
         let path = PathBuf::from(std::env::var_os("M8S_V0_PLAN").context("Configure M8S_V0_PLAN")?);
         let plan = read(&path)?;
         ensure!(
-            plan["schema"] == "m8s.vast-demo/v1"
+            (plan["schema"] == "m8s.vast-demo/v1" || plan["schema"] == nebius::SCHEMA)
                 && plan["model"] == "qwen3.8-27b"
                 && plan["token_target"].is_string()
                 && plan.get("attachment").is_none(),
@@ -339,6 +340,16 @@ pub async fn execute(request: Request) -> Result<Value> {
     let c = Config::load()?;
     execute_config(&c, request).await
 }
+// A concurrent fork can briefly retain the open file description until exec.
+// Release explicitly so a completed quote can be consumed immediately.
+struct OperationLock(fs::File);
+
+impl Drop for OperationLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 async fn execute_config(c: &Config, request: Request) -> Result<Value> {
     // Read-only observations must remain available while quotes or launches mutate
     // control state. Partial/new files project conservatively as not ready.
@@ -354,8 +365,11 @@ async fn execute_config(c: &Config, request: Request) -> Result<Value> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(c.root.join("operator.lock"))?;
         fs2::FileExt::try_lock_exclusive(&lock).context("Another operation is active")?;
-        Some(lock)
+        Some(OperationLock(lock))
     };
+    if c.plan["schema"] == nebius::SCHEMA {
+        return nebius::execute(c, request).await;
+    }
     let intent = c.root.join("operator-intent.json");
     let result = match request {
         Request::Offers {} => {
