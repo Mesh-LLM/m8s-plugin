@@ -9,7 +9,7 @@ explains the earlier certified private-fork demonstrations. They are not v0 proo
 
 ## Generic Mesh 0.81 worker
 
-[Worker contract](worker-image.json) · [Glimmer instructions](../../docs/GLIMMER.md)
+[Example Dockerfile](../../examples/cuda-worker/Dockerfile) · [Historical build](worker-image.json) · [Glimmer instructions](../../docs/GLIMMER.md)
 
 Run `deploy/container/build-worker /absolute/path/to/release-cache` from the
 repository root. The helper stages only the two public release archives,

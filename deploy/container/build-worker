@@ -12,5 +12,6 @@ fetch() {
 }
 fetch mesh-llm v0.81.0 mesh-llm-x86_64-unknown-linux-gnu-cuda-12.tar.gz
 fetch skippy v0.80.13 skippy-v0.80.13-linux-x86_64-cuda12.tar.gz
-cp Dockerfile.worker token_provision.py token_status.py vast_provision.py "$stage/"
-docker build --platform linux/amd64 -f "$stage/Dockerfile.worker" -t m8s-worker:mesh-0.81.0-cuda12 "$stage"
+cp ../../examples/cuda-worker/Dockerfile "$stage/"
+cp token_provision.py token_status.py vast_provision.py "$stage/"
+docker build --platform linux/amd64 -t m8s-worker:mesh-0.81.0-cuda12 "$stage"

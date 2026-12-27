@@ -52,7 +52,7 @@ enabled = true
 Export `M8S_CLI` and `M8S_V0_PLAN` before starting that host. The plan can be
 prepared from [the inert token-only template](../docs/v0-plan.template.json);
 replace its placeholders only after reconciling the operator's budget and
-selecting a qualified stock worker image. Keep the plan and join token private.
+selecting a [qualified worker image](../examples/README.md) by digest. Keep the plan and join token private.
 Start or select a model-free private client, bind the target file to that exact
 node and mesh, then request offers and a fresh quote. `launch` consumes that quote
 only once. Poll `status` for actual canary verification and use `remove` to

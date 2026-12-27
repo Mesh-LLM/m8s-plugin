@@ -83,8 +83,10 @@ Neither is a cryptographic attestation of the provider.
 
 ## Prepare a live run
 
-1. Use the published [generic worker digest](../deploy/container/worker-image.json).
-   Its SSH supervisor passed local rejection, cancellation and deadline
+1. Select a [compatible image by digest](../examples/README.md). The
+   [recorded demo build](../deploy/container/worker-image.json) predates
+   the current isolation changes. Qualify your own build separately.
+   The recorded build passed local rejection, cancellation and deadline
    checks. An isolated local container joined an ephemeral Mesh client and
    began the model download before the live trial.
 2. Build the CLI and plugin as described in the [README](../README.md).

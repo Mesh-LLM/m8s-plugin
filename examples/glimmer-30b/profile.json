@@ -1,0 +1,5 @@
+{
+  "model": "glimmer-30b",
+  "tier": "glimmer-30b",
+  "disk_gb": 64
+}

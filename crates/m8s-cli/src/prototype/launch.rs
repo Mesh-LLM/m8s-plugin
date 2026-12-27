@@ -62,19 +62,32 @@ struct Plan {
     policy: AdminBudget,
     request: BudgetRequest,
 }
-// Reject arbitrary digests and the previous Blackwell-only or incompatible bundles.
+// The operator selects the worker. Refuse known incompatible builds even
+// when mirrored under another name. A valid pin alone cannot prove GPU support.
 fn glimmer_image_candidate(image: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(include_str!(
-        "../../../../deploy/container/worker-image.json"
-    ))
-    .is_ok_and(|contract| contract["image"] == image)
+    let Some((_, digest)) = image.split_once("@sha256:") else {
+        return false;
+    };
+    // Two SM120-only workers and the 0.81 build with a misplaced CUDA bundle.
+    const INCOMPATIBLE: [&str; 3] = [
+        "84d54fe349c24a214a53a691277831e6652234a375f25eb287a01f09ae4ea064",
+        "35f7b629876cc888f951410485012799cb2c2fc4ca928a07f51aa531526e26e9",
+        "3cb48cd1f73b1130c0a01978209f2d3bf0abb274d994b35f7112f1ba43e06562",
+    ];
+    !INCOMPATIBLE
+        .iter()
+        .any(|bad| digest.eq_ignore_ascii_case(bad))
 }
 fn load(path: &Path) -> Result<Plan> {
     let bytes = super::super::models::load_bytes(path).map_err(|_| ERROR)?;
+    parse_plan(&bytes)
+}
+fn parse_plan(bytes: &[u8]) -> Result<Plan> {
     if bytes.len() > 32768 {
         return Err(ERROR);
     }
-    let p: Plan = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
+    let p: Plan = serde_json::from_slice(bytes).map_err(|_| ERROR)?;
+    RecoveryIntent::new(&p.owner, &p.node_uid, &p.tier, &p.image).map_err(|_| ERROR)?;
     if (p.token_target.is_some()
         && (p.attachment.is_some() || !matches!(p.model, DemoModel::Qwen38 | DemoModel::Glimmer)))
         || (matches!(p.model, DemoModel::Glimmer)
@@ -875,15 +888,47 @@ mod allowance_tests {
             assert!(!glimmer_image_candidate(stock[field].as_str().unwrap()));
         }
         assert!(!glimmer_image_candidate("example:latest"));
+        assert!(!glimmer_image_candidate(
+            "mirror.example/old@sha256:3cb48cd1f73b1130c0a01978209f2d3bf0abb274d994b35f7112f1ba43e06562"
+        ));
         let worker: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../deploy/container/worker-image.json"
         ))
         .unwrap();
         assert!(glimmer_image_candidate(worker["image"].as_str().unwrap()));
-        assert!(!glimmer_image_candidate(&format!(
-            "example@sha256:{}",
+        assert!(glimmer_image_candidate(&format!(
+            "registry.example/team/custom@sha256:{}",
             "a".repeat(64)
         )));
+    }
+    #[test]
+    fn example_plans_accept_operator_pins_and_reject_mutable_or_invalid_images() {
+        for profile in [
+            include_str!("../../../../examples/glimmer-30b/profile.json"),
+            include_str!("../../../../examples/qwen-27b/profile.json"),
+        ] {
+            let mut plan: serde_json::Value =
+                serde_json::from_str(include_str!("../../../../docs/v0-plan.template.json"))
+                    .unwrap();
+            let fields: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(profile).unwrap();
+            plan.as_object_mut().unwrap().extend(fields);
+            plan["policy"]["trial_all_in"] = 1_500_000.into();
+            let pin = format!("registry.example/team/custom@sha256:{}", "a".repeat(64));
+            plan["image"] = pin.clone().into();
+            let parse =
+                |plan: &serde_json::Value| super::parse_plan(&serde_json::to_vec(plan).unwrap());
+            assert_eq!(parse(&plan).unwrap().image, pin);
+            for image in [
+                "custom:latest",
+                "custom@sha256:1234",
+                "",
+                &pin.replace("aaaa", "xxxx"),
+            ] {
+                plan["image"] = image.into();
+                assert!(parse(&plan).is_err());
+            }
+        }
     }
     #[test]
     fn retained_claims_do_not_become_new_spendable_credit() {
