@@ -23,6 +23,26 @@ pub struct GpuObservation {
     pub advertised_download_mbps: u64,
     pub driver_cuda_support: f64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuTarget {
+    Any,
+    Blackwell,
+    Rtx3090,
+}
+impl GpuTarget {
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::Any => &[],
+            Self::Blackwell => &[
+                "RTX PRO 5000",
+                "RTX PRO 6000",
+                "RTX PRO 6000 WS",
+                "RTX PRO 6000 S",
+            ],
+            Self::Rtx3090 => &["RTX 3090"],
+        }
+    }
+}
 /// Explicit experiment sizing. Prices still enter the durable budget admission.
 #[derive(Clone, Copy)]
 pub struct Requirements {
@@ -31,7 +51,7 @@ pub struct Requirements {
     pub min_gpu_memory_mib: u64,
     pub min_host_memory_mib: u64,
     pub min_download_mbps: u64,
-    pub blackwell_sm120: bool,
+    pub gpu: GpuTarget,
 }
 impl Default for Requirements {
     fn default() -> Self {
@@ -41,7 +61,7 @@ impl Default for Requirements {
             min_gpu_memory_mib: 0,
             min_host_memory_mib: 8192,
             min_download_mbps: 0,
-            blackwell_sm120: false,
+            gpu: GpuTarget::Any,
         }
     }
 }
@@ -155,10 +175,15 @@ impl<S: FnMut() -> Result<SecretValue>> PreflightHttps<S> {
         // profile, rather than burying compatible cards under cheap listings.
         let mut offers = Vec::new();
         for minimum in [0, 24000, 48000, 80000, u64::MAX] {
+            if requirements.gpu == GpuTarget::Rtx3090 && minimum != u64::MAX {
+                continue;
+            }
             let mut query = json!({"allocated_storage":disk_gb,"limit":15,"type":"on-demand",
                 "verified":{"eq":true},"rentable":{"eq":true},"rented":{"eq":false},
                 "gpu_ram":{"gte":minimum},"disk_space":{"gte":disk_gb},"dph_total":{"lte":3},"order":[["dph_total","asc"]]});
             if minimum == u64::MAX {
+                query["dph_total"] =
+                    json!({"lte": requirements.max_compute_hourly as f64/1_000_000.0});
                 query["gpu_ram"] = json!({"gte":requirements.min_gpu_memory_mib});
                 query["num_gpus"] = json!({"eq":1});
                 query["cpu_cores_effective"] = json!({"gte":4});
@@ -169,8 +194,8 @@ impl<S: FnMut() -> Result<SecretValue>> PreflightHttps<S> {
                 for direction in ["inet_up_cost", "inet_down_cost"] {
                     query[direction] = json!({"lte":requirements.max_transfer_micro_usd_per_gb as f64/1_000_000.0});
                 }
-                if requirements.blackwell_sm120 {
-                    query["gpu_name"] = json!({"in":["RTX PRO 5000","RTX PRO 6000","RTX PRO 6000 WS","RTX PRO 6000 S"]});
+                if requirements.gpu != GpuTarget::Any {
+                    query["gpu_name"] = json!({"in": requirements.gpu.names()});
                     query["cuda_max_good"] = json!({"gte":12.8});
                 }
             }
@@ -184,6 +209,9 @@ impl<S: FnMut() -> Result<SecretValue>> PreflightHttps<S> {
                 if let Ok(mut offer) = catalog_offer(row, disk_gb) {
                     offer.qualified_for_profile =
                         minimum == u64::MAX && qualify(row, disk_gb, requirements).is_ok();
+                    if requirements.gpu == GpuTarget::Rtx3090 && !offer.qualified_for_profile {
+                        continue;
+                    }
                     if let Some(existing) = offers
                         .iter_mut()
                         .find(|existing: &&mut CatalogOffer| existing.id == offer.id)
@@ -272,7 +300,9 @@ impl<S: FnMut() -> Result<SecretValue>> PreflightHttps<S> {
         }
         self.stage = "vast-credit-check";
         let credit = number(&account, "credit", 1_000_000, false)?;
-        if credit < 6_000_000 {
+        // The controller checks the full attempt allowance against this credit
+        // before CREATE. A low-cost Glimmer quote need not fund a $6 attempt.
+        if credit == 0 || (requirements.gpu != GpuTarget::Rtx3090 && credit < 6_000_000) {
             return Err(Error::Unavailable);
         }
         self.stage = "vast-complete-inventory";
@@ -312,8 +342,8 @@ impl<S: FnMut() -> Result<SecretValue>> PreflightHttps<S> {
             query["inet_down"] = json!({"gte": requirements.min_download_mbps});
             query["geolocation"] = json!({"notin": ["CN", "CU", "IR", "KP", "SY", "RU", "BY"]});
         }
-        if requirements.blackwell_sm120 {
-            query["gpu_name"] = json!({"in": ["RTX PRO 5000", "RTX PRO 6000", "RTX PRO 6000 WS", "RTX PRO 6000 S"]});
+        if requirements.gpu != GpuTarget::Any {
+            query["gpu_name"] = json!({"in": requirements.gpu.names()});
             query["cuda_max_good"] = json!({"gte": 12.8});
         }
         if let Some(machine) = machine_id {
@@ -347,7 +377,7 @@ impl<S: FnMut() -> Result<SecretValue>> PreflightHttps<S> {
             .into_iter()
             .find(|v| selected_offer.is_none_or(|id| id == v.0))
             .ok_or(Error::Unavailable)?;
-        let provider_reported_gpu = if requirements.blackwell_sm120 {
+        let provider_reported_gpu = if requirements.gpu != GpuTarget::Any {
             let row = rows
                 .iter()
                 .find(|row| row.get("id").and_then(Value::as_u64) == Some(offer_id.get()))
@@ -507,14 +537,15 @@ fn qualify(
             return Err(Error::Unavailable);
         }
     }
-    if requirements.blackwell_sm120
-        && (!matches!(
-            row.get("gpu_name").and_then(Value::as_str),
-            Some("RTX PRO 5000" | "RTX PRO 6000" | "RTX PRO 6000 WS" | "RTX PRO 6000 S")
-        ) || !row
-            .get("cuda_max_good")
-            .and_then(Value::as_f64)
-            .is_some_and(|n| n >= 12.8))
+    if requirements.gpu != GpuTarget::Any
+        && (!requirements
+            .gpu
+            .names()
+            .contains(&row["gpu_name"].as_str().ok_or(Error::Unavailable)?)
+            || !row
+                .get("cuda_max_good")
+                .and_then(Value::as_f64)
+                .is_some_and(|n| n >= 12.8))
     {
         return Err(Error::Unavailable);
     }
@@ -578,13 +609,35 @@ mod tests {
             min_gpu_memory_mib: 48000,
             min_host_memory_mib: 64000,
             min_download_mbps: 4000,
-            blackwell_sm120: true,
+            gpu: GpuTarget::Blackwell,
         };
         let row = json!({"id":42,"dph_total":"0.74","storage_cost":"0.2",
             "inet_up_cost":"0.004","inet_down_cost":"0.003", "rentable":true,
             "rented":false,"verification":"verified","gpu_ram":48935,"num_gpus":1,
             "cpu_ram":64000,"inet_down":12000,"geolocation":"Virginia, US",
             "gpu_name":"RTX PRO 5000","cuda_max_good":13.0});
+        let glimmer = Requirements {
+            gpu: GpuTarget::Rtx3090,
+            min_gpu_memory_mib: 24000,
+            max_compute_hourly: 400_000,
+            ..requirements
+        };
+        let mut ampere = row.clone();
+        ampere["gpu_name"] = json!("RTX 3090");
+        ampere["gpu_ram"] = json!(24576);
+        ampere["dph_total"] = json!("0.25");
+        assert!(qualify(&ampere, 64, glimmer).is_ok());
+        for (key, bad) in [
+            ("gpu_name", json!("RTX 3090 Ti")),
+            ("gpu_ram", json!(23999)),
+            ("num_gpus", json!(2)),
+            ("cuda_max_good", json!(12.7)),
+            ("dph_total", json!("0.41")),
+        ] {
+            let mut rejected = ampere.clone();
+            rejected[key] = bad;
+            assert!(qualify(&rejected, 64, glimmer).is_err(), "{key}");
+        }
         let qwen = Requirements {
             min_host_memory_mib: 128000,
             ..requirements

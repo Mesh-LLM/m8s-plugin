@@ -41,7 +41,7 @@ const FIELDS: &[&str] = &[
     "console_port",
 ];
 
-pub use super::provision_protocol::{FLINT_MODEL_REF, QWEN38_MODEL_REF};
+pub use super::provision_protocol::{FLINT_MODEL_REF, GLIMMER_MODEL_REF, QWEN38_MODEL_REF};
 
 /// One-use secret frame. Only public configuration is encoded as JSON; the
 /// nonce and node key are appended in the receiver's fixed raw wire format.
@@ -77,7 +77,7 @@ impl ProvisionPacket {
                     Some("qwen2.5-0.5b-instruct-q4_k_m"),
                     Some("/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
                 )
-            ) || ([FLINT_MODEL_REF, QWEN38_MODEL_REF]
+            ) || ([FLINT_MODEL_REF, GLIMMER_MODEL_REF, QWEN38_MODEL_REF]
                 .iter()
                 .any(|model| config["model"] == *model)
                 && config["gguf"].is_null()))
@@ -144,7 +144,10 @@ impl ProvisionPacket {
         if object.len() != fields.len()
             || fields.iter().any(|f| !object.contains_key(*f))
             || config["schema"] != "m8s.token-join/v0"
-            || config["model"] != QWEN38_MODEL_REF
+            || !matches!(
+                config["model"].as_str(),
+                Some(QWEN38_MODEL_REF | GLIMMER_MODEL_REF)
+            )
             || image.len() != 64
             || !image.bytes().all(|b| b.is_ascii_hexdigit())
             || !matches!(mesh.len(), 16 | 32 | 64)

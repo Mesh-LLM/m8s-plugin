@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Load the pinned Glimmer text GGUF and measure two real local completions."""
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+container = Path(__file__).resolve().parents[1] / 'deploy/container'
+sys.path.insert(0, str(container))
+from artifacts import check_model
+from vast_provision import GLIMMER_MODEL_REF
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('directory', type=Path, help='local model cache')
+    parser.add_argument('--download', action='store_true', help='download the 16.76 GB GGUF if absent')
+    parser.add_argument('--server', default='llama-server')
+    args = parser.parse_args()
+    binary = shutil.which(args.server)
+    if not binary:
+        parser.error('Install llama-server b10353 or newer or select it with --server')
+    version = subprocess.check_output([binary, '--version'], stderr=subprocess.STDOUT, text=True)
+    build = re.search(r'build (\d+)', version) or re.search(r'version: (\d+)', version)
+    if not build or int(build.group(1)) < 10353:
+        parser.error('Glimmer needs llama-server b10353 or newer. Found ' + version.splitlines()[0])
+    repo, ref = GLIMMER_MODEL_REF.split('@')
+    model = args.directory / ref.split('/')[1]
+    contract = container / 'glimmer-model-artifact.json'
+    if not model.exists():
+        if not args.download:
+            parser.error('No local GGUF. Use --download to fetch the pinned file.')
+        args.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        part = model.with_suffix('.partial')
+        if part.is_symlink():
+            parser.error('Refusing a symlink in the download cache')
+        subprocess.run(['curl', '-q', '--proto', '=https', '--fail', '--location',
+                        '--continue-at', '-', '--output', str(part),
+                        f'https://huggingface.co/{repo}/resolve/{ref}'], check=True)
+        check_model(part, contract)
+        part.rename(model)
+    else:
+        check_model(model, contract)
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+    alias = 'glimmer-' + secrets.token_hex(12)
+    start = time.monotonic()
+    child = subprocess.Popen([binary, '-m', str(model), '--alias', alias, '--host', '127.0.0.1',
+                              '--port', str(port), '-c', '4096', '-np', '1', '-ngl', '99'],
+                             stdout=sys.stderr)
+    try:
+        while time.monotonic() - start < 240:
+            if child.poll() is not None:
+                sys.exit('llama-server exited during model loading')
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+            try:
+                conn.request('GET', '/v1/models')
+                response = conn.getresponse()
+                if response.status == 200 and any(m['id'] == alias for m in json.load(response)['data']):
+                    break
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                conn.close()
+            time.sleep(1)
+        else:
+            sys.exit('Model did not load within 240 seconds')
+        print(json.dumps(dict(model=GLIMMER_MODEL_REF, load_seconds=time.monotonic()-start)))
+        messages = []
+        for prompt in ['Explain a mesh network in two sentences.', 'How would a remote GPU help my Mac on that network?']:
+            messages.append(dict(role='user', content=prompt))
+            data = dict(model=alias, messages=messages, stream=False, max_tokens=512, reasoning_effort='low')
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=120)
+            start = time.monotonic()
+            try:
+                conn.request('POST', '/v1/chat/completions', json.dumps(data), {'Content-Type':'application/json'})
+                response = conn.getresponse()
+                if response.status != 200:
+                    sys.exit(f'Completion failed with HTTP {response.status}')
+                reply = json.load(response)
+            finally:
+                conn.close()
+            choice = reply['choices'][0]
+            answer = choice['message']['content']
+            if reply['model'] != alias or choice['finish_reason'] != 'stop' or not answer.strip():
+                sys.exit('Incomplete or unexpected model response')
+            messages.append(dict(role='assistant', content=answer))
+            print(json.dumps(dict(answer=answer, elapsed_seconds=time.monotonic()-start,
+                                  decode_tok_s=reply.get('timings', {}).get('predicted_per_second'))))
+    finally:
+        child.terminate()
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    main()

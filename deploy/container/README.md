@@ -7,6 +7,26 @@ Historical build/run receipts and accounting notes were preserved privately and
 removed from this source guide. [Historical evidence scope](../../docs/HISTORICAL_EVIDENCE.md)
 explains the earlier certified private-fork demonstrations. They are not v0 proof.
 
+## Generic Mesh 0.81 worker
+
+[Example Dockerfile](../../examples/cuda-worker/Dockerfile) · [Historical build](worker-image.json) · [Glimmer instructions](../../docs/GLIMMER.md)
+
+Run `deploy/container/build-worker /absolute/path/to/release-cache` from the
+repository root. The helper stages only the two public release archives,
+the Dockerfile and three scripts. The Dockerfile verifies both digests.
+No baked-in GGUF, token, model cache or provider credential is needed.
+The controller selects the pinned Hugging Face reference in the encrypted
+join frame. Only pinned top-level text GGUF filenames are accepted.
+
+Mesh's Linux CUDA archive carries a CPU product manifest. Put the matching
+Skippy CUDA bundle under `/opt/skippy/native-runtimes` and pass it through
+`MESH_LLM_NATIVE_RUNTIME_BUNDLE_DIR`. Do not place it beside the CPU
+bundle. The Mesh runtime validates the single adjacent product path at
+startup, even when `runtime list` discovers both bundles. The original
+digest beginning `3cb48cd1` failed that check and must not be used.
+Verify a real isolated join in addition to the local SSH refusal, cancel
+and deadline checks before promoting a new digest.
+
 ## Worker isolation
 
 The launcher checks the running instance's port map before provisioning and
@@ -66,13 +86,13 @@ issuer. Dedicated launches generate a fresh signing key. An attached owner
 may already have signed other devices. These controls assume a trusted GPU
 host and provider.
 
-## Stock-Mesh worker
+## Historical 0.78 stock worker
 
 `Dockerfile.stock` packages a complete unmodified upstream Linux CUDA product,
 `token_provision.py`, `token_status.py`, and the shared restricted SSH setup in `vast_provision.py`.
 It contains no model weights or owner signing key. Default plugin loading is
 disabled on the worker; the owner runs the m8s plugin. Mesh downloads the pinned
-Qwen artifact after receiving the join token over host-key-verified SSH stdin.
+Qwen or Glimmer artifact after receiving the join token over host-key-verified SSH stdin.
 
 Build the full native runtime, host, console and product archive using upstream
 `just` recipes from an exact main commit. The Linux builder needs the upstream
@@ -87,7 +107,7 @@ current main/toolchain pins and the single-GPU `GGML_CUDA_NCCL=OFF` build option
 The CUDA devel base auto-enables NCCL otherwise, but upstream's package validator
 does not include NCCL in its reviewed redistributables. The recipe keeps that
 validator unchanged. Its `product` target exports the upstream archives; it is
-not the worker image. It targets Linux x86_64, CUDA 12 and SM120 only. Export
+not the worker image. It targets Linux x86_64 and CUDA 12. SM120 is the default. For an experimental RTX 3090 build add `--build-arg M8S_CUDA_ARCH=86` to the builder command. See [Glimmer qualification](../../docs/GLIMMER.md). Export
 from an empty build context (the recipe fetches only public source/dependencies):
 
 ```sh

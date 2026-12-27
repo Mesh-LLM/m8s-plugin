@@ -104,6 +104,7 @@ impl Config {
             None => [
                 m8s_provider::vast::provision_protocol::FLINT_MODEL_REF,
                 m8s_provider::vast::provision_protocol::QWEN38_MODEL_REF,
+                m8s_provider::vast::provision_protocol::GLIMMER_MODEL_REF,
             ]
             .contains(&self.model.as_str()),
         }

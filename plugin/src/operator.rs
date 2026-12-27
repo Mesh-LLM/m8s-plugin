@@ -97,7 +97,10 @@ impl Config {
         let plan = read(&path)?;
         ensure!(
             plan["schema"] == "m8s.vast-demo/v1"
-                && plan["model"] == "qwen3.8-27b"
+                && matches!(plan["model"].as_str(), Some("qwen3.8-27b" | "glimmer-30b"))
+                && plan["disk_gb"]
+                    .as_u64()
+                    .is_some_and(|gb| (64..=128).contains(&gb))
                 && plan["token_target"].is_string()
                 && plan.get("attachment").is_none(),
             "Expected explicit token-only plan"
@@ -117,6 +120,14 @@ impl Config {
             "Invalid control directory"
         );
         Ok(Self { cli, plan, root })
+    }
+    fn glimmer(&self) -> bool {
+        self.plan["model"] == "glimmer-30b"
+    }
+    fn profile_args(&self, args: &mut Vec<String>) {
+        if self.glimmer() {
+            args.extend(["--model".into(), "glimmer-30b".into()]);
+        }
     }
     fn target(&self) -> Result<Value> {
         read(Path::new(
@@ -360,7 +371,8 @@ async fn execute_config(c: &Config, request: Request) -> Result<Value> {
     let result = match request {
         Request::Offers {} => {
             let mut args = c.command_args("vast-offers")?;
-            args.extend(["--disk-gb".into(), "80".into()]);
+            args.extend(["--disk-gb".into(), c.plan["disk_gb"].to_string()]);
+            c.profile_args(&mut args);
             c.cli(args).await?
         }
         Request::Quote {
@@ -381,13 +393,24 @@ async fn execute_config(c: &Config, request: Request) -> Result<Value> {
                     .context("Missing account")?
                     .to_string(),
                 "--disk-gb".into(),
-                "80".into(),
+                c.plan["disk_gb"].to_string(),
                 "--offer".into(),
                 offer_id.to_string(),
                 "--machine".into(),
                 machine_id.to_string(),
             ]);
+            c.profile_args(&mut args);
             let prices = c.cli(args).await?;
+            if c.glimmer() {
+                let cap = c.cap()?;
+                ensure!(
+                    prices["provider_reported_gpu"]["name"] == "RTX 3090"
+                        && prices["available_credit_micro_usd"]
+                            .as_u64()
+                            .is_some_and(|credit| credit >= cap),
+                    "GPU or remaining credit does not cover this plan"
+                );
+            }
             ensure!(prices["offer_id"] == offer_id, "Offer changed");
             let estimate = quote_estimate(&c.plan, &prices, i64::try_from(now())?)?;
             let mut nonce = [0u8; 32];
@@ -398,7 +421,12 @@ async fn execute_config(c: &Config, request: Request) -> Result<Value> {
             plan["offer_machine_id"] = json!(machine_id);
             let quote = json!({"quote_id":id,"expires_at":now()+30,"plan":plan,"target":target,"prices":prices});
             write_new(&c.root.join(format!("quote-{id}.json")), &quote)?;
-            json!({"quote_id":id,"expires_at":quote["expires_at"],"model":"Qwen 3.8 27B · token-only v0","target":{"node_id":target["node_id"],"mesh_id":target["mesh_id"]},"cap_micro_usd":c.cap()?,"estimated_reserve_micro_usd":estimate,"prices":prices,"admission":"token-only-provider-trusted","certificate_verified":false})
+            let label = if c.glimmer() {
+                "Muse Glimmer 30B · token-only v0"
+            } else {
+                "Qwen 3.8 27B · token-only v0"
+            };
+            json!({"quote_id":id,"expires_at":quote["expires_at"],"model":label,"target":{"node_id":target["node_id"],"mesh_id":target["mesh_id"]},"cap_micro_usd":c.cap()?,"estimated_reserve_micro_usd":estimate,"prices":prices,"admission":"token-only-provider-trusted","certificate_verified":false})
         }
         Request::Launch { quote_id } => {
             ensure!(
@@ -480,6 +508,8 @@ async fn execute_config(c: &Config, request: Request) -> Result<Value> {
                 && ready.as_ref().zip(node.as_ref()).is_some_and(|(r, n)| {
                     r["schema"] == "m8s.token-ready/v0"
                         && r["certificate_verified"] == false
+                        && (!c.glimmer()
+                            || r["model"] == "meta-models/Muse-Glimmer-30B-GGUF:Q4_K_M")
                         && r["instance_id"] == n["instance_id"]
                         && r["mesh_id"] == target["mesh_id"]
                         && live
@@ -487,7 +517,7 @@ async fn execute_config(c: &Config, request: Request) -> Result<Value> {
                             .is_some_and(|status| worker_present(status, r))
                 });
 
-            json!({"provider_configured":provider_configured(&c.plan),"worker_status":worker_status,"ready":active_ready,"offer_id":read(&intent).ok().map(|v|v["offer_id"].clone()),"expires_at":read(&intent).ok().map(|v|v["expires_at"].clone()),"removal_requested":c.root.join("down-requested").exists(),"node_id":ready.as_ref().and_then(|r|r["node_id"].as_str()),"target":{"node_id":target["node_id"],"mesh_id":target["mesh_id"]},"attempt_consumed":intent.try_exists()?,"provider_confirmed_removed":removed,"instance_id":node.as_ref().and_then(|v|v["instance_id"].as_u64()),"certificate_verified":false,"admission":"token-only-provider-trusted","inference_verified":removed&&evidence.as_ref().is_some_and(|e|e["schema"]=="m8s.vast-demo-evidence/v1"&&e["certificate_verified"]==false&&e["admission"]=="token-only-provider-trusted"&&e["owner_routed_inference"]==true&&e["provider_confirmed_absent"]==true&&e["image"]==c.plan["image"]&&node.as_ref().is_some_and(|n|e["instance_id"]==n["instance_id"]))})
+            json!({"model":c.plan["model"],"provider_configured":provider_configured(&c.plan),"worker_status":worker_status,"ready":active_ready,"offer_id":read(&intent).ok().map(|v|v["offer_id"].clone()),"expires_at":read(&intent).ok().map(|v|v["expires_at"].clone()),"removal_requested":c.root.join("down-requested").exists(),"node_id":ready.as_ref().and_then(|r|r["node_id"].as_str()),"target":{"node_id":target["node_id"],"mesh_id":target["mesh_id"]},"attempt_consumed":intent.try_exists()?,"provider_confirmed_removed":removed,"instance_id":node.as_ref().and_then(|v|v["instance_id"].as_u64()),"certificate_verified":false,"admission":"token-only-provider-trusted","inference_verified":removed&&evidence.as_ref().is_some_and(|e|e["schema"]=="m8s.vast-demo-evidence/v1"&&e["certificate_verified"]==false&&e["admission"]=="token-only-provider-trusted"&&e["owner_routed_inference"]==true&&e["provider_confirmed_absent"]==true&&e["image"]==c.plan["image"]&&node.as_ref().is_some_and(|n|e["instance_id"]==n["instance_id"]))})
         }
     };
     Ok(json!({"schema":"m8s.operator/v0","result":result}))
@@ -495,6 +525,25 @@ async fn execute_config(c: &Config, request: Request) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_plan_can_choose_glimmer() {
+        let mut config = Config {
+            plan: json!({"model":"glimmer-30b"}),
+            root: PathBuf::new(),
+            cli: PathBuf::new(),
+        };
+        let mut args = vec![];
+        config.profile_args(&mut args);
+        assert_eq!(args, ["--model", "glimmer-30b"]);
+        config.plan["model"] = json!("qwen3.8-27b");
+        args.clear();
+        config.profile_args(&mut args);
+        assert!(args.is_empty());
+        assert!(
+            serde_json::from_value::<Request>(json!({"operation":"offers","model":"glimmer-30b"}))
+                .is_err()
+        );
+    }
     #[test]
     fn observations_are_fresh_resource_bound_and_not_readiness() {
         let value = json!({"schema":"m8s.token-observation/v0","image":"image","instance_id":7,"observed_at":100,"worker":{"schema":"m8s.token-worker-status/v0","phase":"starting","worker_running":true,"cache_file_bytes":123,"runtime_error_count":2,"runtime_error_download":true,"runtime_error_timeout":"private-token","recent_errors":["private-error"],"join_token":"private-token","ready":true}});

@@ -1,5 +1,7 @@
 # m8s-plugin
 
+[Watch Muse Glimmer 30B on a rented RTX 3090](docs/assets/glimmer-demo.mp4) · [Measurements and setup](docs/GLIMMER.md)
+
 <a href="docs/assets/qwen27-demo.mp4"><img src="docs/assets/qwen27-demo.gif" width="640" alt="Live demo: book a GPU, inspect the mesh, chat with Qwen 27B, and release compute"></a>
 
 [Watch the one-minute demo](docs/assets/qwen27-demo.mp4) · [30-second GIF](docs/assets/qwen27-demo.gif) · [Acceptance evidence](docs/V0_ACCEPTANCE.md)
@@ -32,6 +34,12 @@ No admission policy is silently disabled. Certified admission is tracked in
 - Removal requires matching provider-confirmed absence. Failed or unsettled
   attempts retain their reservations; stopped instances are not destroyed.
 
+## Bring your own worker
+
+[Worker examples](examples/README.md) include a CUDA Dockerfile, the custom
+worker requirements and two offline plan profiles. Choose a compatible image
+by digest in your private plan. The example registry is optional.
+
 ## Build and configuration
 
 ```sh
@@ -41,7 +49,7 @@ cargo build --manifest-path plugin/Cargo.toml --locked -j2
 
 Configure `M8S_CLI` with the absolute controller executable and `M8S_V0_PLAN` with
 an explicit private bounded plan. The plan selects a private `token_target` file,
-immutable stock worker image, credential file, account, cumulative baseline and
+immutable compatible worker image, credential file, account, cumulative baseline and
 cleanup reserves. Tool arguments cannot supply keys, token values, executable
 paths or policy overrides. See [the v0 runbook and acceptance gates](docs/V0_TOKEN_JOIN.md).
 

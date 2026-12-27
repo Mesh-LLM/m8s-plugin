@@ -14,6 +14,8 @@ legacy read-only controller `status`. The pinned stock-Mesh workflow passed
 {"operation":"remove"}
 ```
 
+For the experimental [Glimmer profile](../docs/GLIMMER.md), the selected plan fixes the model and restricts offers to a single RTX 3090.
+
 The plugin inherits `M8S_CLI` and `M8S_V0_PLAN` from its host. These must select an
 owned executable and a private, explicit token-only launch plan; no request can
 change credentials, target files, image or financial policy. One durable attempt
@@ -50,7 +52,7 @@ enabled = true
 Export `M8S_CLI` and `M8S_V0_PLAN` before starting that host. The plan can be
 prepared from [the inert token-only template](../docs/v0-plan.template.json);
 replace its placeholders only after reconciling the operator's budget and
-selecting a qualified stock worker image. Keep the plan and join token private.
+selecting a [qualified worker image](../examples/README.md) by digest. Keep the plan and join token private.
 Start or select a model-free private client, bind the target file to that exact
 node and mesh, then request offers and a fresh quote. `launch` consumes that quote
 only once. Poll `status` for actual canary verification and use `remove` to
@@ -61,8 +63,8 @@ launch by deleting its intent or accounting files. See the
 The controller executable is configured separately. For legacy status only,
 set `M8S_CONTROL_SOCKET` to the owner controller socket.
 
-The SDK pin is upstream main `2809443345ea8134db62a8b433f5bb2bb5f1d123`.
-Actual stock-main host registration and an MCP status call passed; see
+The SDK pin is upstream v0.81.0 at `ad237997506ee31297749f656483ab0c14fd093f`.
+The 0.81.0 host registered both tools and answered a Glimmer MCP status request. For historical Qwen tests see
 [the validation checkpoint](../docs/V0_VALIDATION.md). The shared operation adapter
 subsequently passed real app booking, canary, two chat turns and independently
 confirmed cleanup; see [acceptance scope](../docs/V0_ACCEPTANCE.md).
