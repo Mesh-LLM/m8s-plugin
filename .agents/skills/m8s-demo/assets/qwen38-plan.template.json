@@ -3,7 +3,7 @@
   "directory": "/absolute/private/NEW-ATTEMPT",
   "mesh": "/absolute/mesh-llm",
   "credential_file": "/absolute/selected.env",
-  "image": "ghcr.io/joabzzz/m8s-prototype@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "image": "ghcr.io/joabzzz/m8s-prototype@sha256:b66520030b5c1219aed9f3f156a237ded7271f6242bb5253a94aa2a6083e0d24",
   "offer_id": null,
   "expected_account_id": 0,
   "disk_gb": 64,

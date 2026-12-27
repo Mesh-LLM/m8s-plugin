@@ -6,6 +6,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location('provision', Path(__file__).parents[1] / 'vast_provision.py')
 P = importlib.util.module_from_spec(SPEC)
@@ -16,6 +17,7 @@ class Provision(unittest.TestCase):
     def config(self):
         c = dict.fromkeys(P.CONFIG_FIELDS, 'synthetic')
         c.update(schema='m8s.vast-node/v1', program='/opt/mesh/mesh-llm',
+                 bind_address='0.0.0.0:40100', port=9337, console_port=3131,
                  gguf='/models/' + P.MODEL + '.gguf', model=P.MODEL,
                  material_root=str(P.ROOT / 'material'))
         return c
@@ -33,6 +35,124 @@ class Provision(unittest.TestCase):
             with self.assertRaises((ValueError, TypeError)):
                 P.public_key(bad)
 
+    def test_sshd_has_no_static_authorization_or_forwarding_fallback(self):
+        config = dict(line.split(' ', 1) for line in P.sshd_config().splitlines())
+        self.assertEqual(config['AuthorizedKeysFile'], 'none')
+        self.assertEqual(config['AuthorizedKeysCommandUser'], 'm8s')
+        self.assertEqual(config['AuthorizedKeysCommand'],
+                         '/usr/bin/python3 -I /usr/local/lib/m8s/vast_provision.py authorize')
+        self.assertEqual(config['AuthenticationMethods'], 'publickey')
+        self.assertEqual(config['PubkeyAcceptedAlgorithms'], 'ssh-ed25519')
+        self.assertEqual(config['DisableForwarding'], 'yes')
+        self.assertEqual(config['PermitUserRC'], 'no')
+        self.assertEqual(config['ForceCommand'],
+                         '/usr/bin/python3 -I /usr/local/lib/m8s/vast_provision.py receive')
+
+    @mock.patch.object(P.socket, 'socket')
+    def test_ssh_key_retires_at_first_attempt_even_if_frame_is_invalid(self, local_socket):
+        channel = local_socket.return_value.__enter__.return_value
+        channel.recv.return_value = b'\x01'
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(P, 'ROOT', Path(root)), \
+                mock.patch.object(P, 'SSHD', Path(root)), \
+                mock.patch.object(P.os, 'geteuid', return_value=P.UID), \
+                mock.patch.dict(P.os.environ, SSH_ORIGINAL_COMMAND='provision-v1'), \
+                mock.patch.object(P.signal, 'alarm'), \
+                mock.patch.object(P.sys, 'stdin', buffer=io.BytesIO(b'bad-frame')), \
+                mock.patch.object(P.sys, 'stdout', buffer=io.BytesIO()) as output:
+            (P.SSHD / 'authorized_keys').write_bytes(b'synthetic-only')
+            P.authorize()
+            self.assertEqual(output.buffer.getvalue(), b'synthetic-only')
+            output.buffer = io.BytesIO()
+            with self.assertRaises(ValueError):
+                P.receive()
+            P.authorize()
+            self.assertEqual(output.buffer.getvalue(), b'')
+            channel.connect.assert_called_once_with(str(P.SSHD / 'handoff'))
+            # Even a second acknowledgement cannot overwrite the marker.
+            with self.assertRaises(FileExistsError):
+                P.receive()
+
+    @mock.patch.object(P.socket, 'socket')
+    def test_receiver_records_claim_only_after_ssh_retirement(self, local_socket):
+        channel = local_socket.return_value.__enter__.return_value
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(P, 'ROOT', Path(root)), \
+                mock.patch.object(P.os, 'geteuid', return_value=P.UID), \
+                mock.patch.dict(P.os.environ, SSH_ORIGINAL_COMMAND='provision-v1'), \
+                mock.patch.object(P.signal, 'alarm'), \
+                mock.patch.object(P, 'sync_directory', side_effect=OSError('sync failed')) as sync, \
+                mock.patch.object(P, 'packet') as packet:
+            marker = P.ROOT / 'provision-consumed'
+            channel.recv.return_value = b''
+            with self.assertRaises(ValueError):
+                P.receive()
+            self.assertFalse(marker.exists())
+            sync.assert_not_called()
+            channel.recv.return_value = b'\x01'
+            with self.assertRaises(OSError):
+                P.receive()
+            self.assertTrue(marker.is_file())
+            packet.assert_not_called()
+
+    @mock.patch.object(P.socket, 'SO_PEERCRED', 17, create=True)
+    def test_credential_requires_correct_peer_exited_listener_and_agent_request(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(P, 'ROOT', Path(root)), \
+                mock.patch.object(P, 'SSHD', Path(root)):
+            marker = P.ROOT / 'provision-consumed'
+            listener = mock.Mock()
+            listener.poll.return_value = None
+            channel = mock.Mock()
+            channel.getsockopt.return_value = struct.pack('3i', 123, P.UID + 1, P.GID)
+            with self.assertRaises(ValueError):
+                P.handoff(listener, channel, b'synthetic')
+            listener.terminate.assert_not_called()
+            channel.getsockopt.return_value = struct.pack('3i', 123, P.UID, P.GID)
+            listener.wait.return_value = 1
+            with self.assertRaises(ValueError):
+                P.handoff(listener, channel, b'synthetic')
+            channel.sendall.assert_not_called()
+            listener.wait.return_value = 0
+            for request, consumed in [(b'', False), (b'\x01', False), (b'\x01', True)]:
+                if consumed:
+                    marker.touch()
+                for name in ('handoff', 'authorized_keys', 'host_key', 'host_key.pub'):
+                    (P.SSHD / name).touch()
+                channel.reset_mock()
+                channel.recv.return_value = request
+                if request and not consumed:
+                    with self.assertRaises(ValueError):
+                        P.handoff(listener, channel, b'synthetic')
+                else:
+                    P.handoff(listener, channel, b'synthetic')
+                expected = [mock.call(b'\x01')]
+                if consumed:
+                    expected.append(mock.call(b'synthetic'))
+                self.assertEqual(channel.sendall.call_args_list, expected)
+                self.assertEqual(list(P.SSHD.iterdir()), [marker] if consumed else [])
+
+    def test_tcp_policy_preserves_dynamic_inference_without_ssh_or_plain_http(self):
+        ports = dict(P.tcp_permissions('32768 60999'))
+        for port in (22, 80, 2222, 2375, 8080, 8888, 32767, 61000):
+            self.assertNotIn(port, ports)
+        for port in (443, 53):
+            self.assertEqual(ports[port], P.CONNECT_TCP)
+        for port in (32768, 60999, 9337):
+            self.assertEqual(ports[port], P.CONNECT_TCP | P.BIND_TCP)
+        self.assertEqual(ports[0], P.BIND_TCP)
+        self.assertEqual(ports[3131], P.BIND_TCP)
+        stock = dict(P.tcp_permissions('32768 60999', status_probe=True))
+        self.assertEqual(stock, {**ports, 3131: P.BIND_TCP | P.CONNECT_TCP})
+        for bad in ('', '1 65535', '33000 32999', '32768 65536', 'x y'):
+            with self.assertRaises(ValueError):
+                list(P.tcp_permissions(bad))
+
+    @mock.patch.object(P.LIBC, 'syscall', return_value=-1)
+    def test_failed_landlock_call_is_fatal(self, syscall):
+        with self.assertRaises(ValueError):
+            P.landlock(P.RESTRICT_SELF, 27, 0)
+        syscall.assert_called_once_with(P.RESTRICT_SELF, 27, 0)
+
     def test_raw_nonce_and_node_key_are_separate_from_public_config(self):
         config, raw, nonce, node_key = P.packet(io.BytesIO(self.frame()))
         self.assertEqual(config, self.config())
@@ -49,7 +169,9 @@ class Provision(unittest.TestCase):
                 P.packet(io.BytesIO(bad))
 
     def test_fixed_paths_unknown_fields_and_duplicate_keys_refuse(self):
-        for field, value in [('program', '/bin/sh'), ('gguf', '/tmp/other.gguf'),
+        for field, value in [('bind_address', '0.0.0.0:9999'),
+                             ('port', 2222), ('console_port', 2222), ('port', 9337.0),
+                             ('program', '/bin/sh'), ('gguf', '/tmp/other.gguf'),
                              ('material_root', '/tmp/other'), ('model', 'other'),
                              ('owner_private_key', 'synthetic')]:
             config = self.config()
