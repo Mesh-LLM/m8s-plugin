@@ -1,0 +1,96 @@
+---
+title: Build and install
+description: Build the controller and plugin, package the archive, install it into stock Mesh, and set the environment the plugin inherits.
+---
+
+# Build and install
+
+The repository builds two artifacts: the **controller** (`m8s` from
+`crates/m8s-cli`, built with the `prototype-vast` feature) and the **plugin**
+binary (`m8s-plugin`). The plugin does not rent anything by itself — every
+`compute` operation shells out to the controller, so both must be present
+before a host starts.
+
+## Build
+
+Requires a current Rust toolchain; the repository's CI pins Rust 1.98.0 and
+caps builds at two parallel jobs:
+
+```sh
+cargo build --locked -j2 -p m8s-cli --features prototype-vast
+cargo build --manifest-path plugin/Cargo.toml --locked -j2
+```
+
+## Package and install the plugin
+
+```sh
+sh plugin/package.sh
+```
+
+This produces `plugin/target/m8s-0.1.0.tar.gz` containing the `m8s` binary,
+`plugin.toml`, `README.md`, and a generated `plugin-manifest.json`. Install it
+with stock Mesh:
+
+```sh
+mesh-llm plugins install --archive plugin/target/m8s-0.1.0.tar.gz --name m8s --version 0.1.0
+```
+
+Enable the installed plugin in the selected stock Mesh config:
+
+```toml
+[[plugin]]
+name = "m8s"
+enabled = true
+```
+
+## Environment the plugin inherits
+
+Export these **before starting the host** — the plugin reads them from its
+environment, never from tool arguments:
+
+| Variable | Used by | Meaning |
+| --- | --- | --- |
+| `M8S_CLI` | `compute` | Absolute path to an owned controller executable. Validated: regular file, owned by the current user, executable, not setuid/setgid/sticky, not group- or world-writable. |
+| `M8S_V0_PLAN` | `compute` | Absolute path to a private token-only launch plan. Validated: regular file owned by the current user with no group/other permission bits, no symlinks, at most 32 KiB. See [Prepare the private plan](/getting-started/plan/). |
+| `M8S_PLUGIN` | Desktop adapter only | Path to the plugin executable for the [m8s-app](https://github.com/joabzzz/m8s-app) opt-in adapter. |
+| `M8S_STOCK_MESH` | Desktop adapter only | Stock Mesh executable for the qualified stock-main local-node path. |
+| `M8S_CONTROL_SOCKET` | Legacy `status` tool | Owner controller socket for read-only fleet observation. |
+
+The desktop adapter consumes the same `m8s.operator/v0` operations through the
+plugin's `--request` stdin mode; neither adapter creates a funding
+authorization.
+
+## Verify the build
+
+Formatting, tests, and Clippy run through the repo check script (two compiler
+jobs, locked dependencies):
+
+```sh
+./scripts/check
+```
+
+`just check` runs the same thing. `scripts/check --help` documents the
+optional `--no-pty` and `--no-acl-mutation` test-selection profiles used in CI.
+
+## What commonly goes wrong
+
+- **"Configure M8S_CLI" / "Expected explicit token-only plan"** — the plugin
+  validates both variables on every operation. Relative paths, symlinks,
+  wrong owners, or permissive modes fail closed.
+- **`--request` rejects large input** — the standalone mode reads at most
+  8192 bytes of JSON from stdin and refuses more.
+- **Errors are deliberately generic** — the tool returns a refusal message and
+  never forwards raw controller errors or private file paths. Check the
+  controller's own logs and the control directory for evidence.
+- **Nothing happens without a plan that can launch** — the shipped template is
+  inert by design; see the [plan page](/getting-started/plan/).
+
+## Authoritative references
+
+- Repository runbook and acceptance gates:
+  [docs/V0_TOKEN_JOIN.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/V0_TOKEN_JOIN.md)
+- Plugin operations and packaging:
+  [plugin/README.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/plugin/README.md)
+- Inert plan template:
+  [docs/v0-plan.template.json](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/v0-plan.template.json)
+- The [compute operations](/operations/) reference on this site.

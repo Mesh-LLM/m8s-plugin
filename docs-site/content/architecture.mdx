@@ -1,0 +1,107 @@
+---
+title: Architecture
+description: How the plugin, controller, and stock worker fit together, and the safety model that gates every rental.
+---
+
+# Architecture and safety model
+
+The system has three cooperating parts with deliberately narrow contracts:
+
+1. **The plugin** (`plugin/`) is a thin adapter. It declares an MCP `compute`
+   tool and a legacy read-only `status` tool, and offers a `--request` stdin
+   mode for the desktop adapter. It validates the environment and private
+   files, shells out to the controller, and projects state — it never talks to
+   a provider itself.
+2. **The controller** (`crates/`, the `m8s prototype …` command family built
+   from `m8s-cli` with the `prototype-vast` feature) retains durable launch
+   intent, cumulative accounting, bounded runtime, and independent
+   exact-resource destruction before `CREATE`.
+3. **The stock worker image** (`deploy/container/Dockerfile.stock`) wraps an
+   immutable, qualified stock Mesh product so the rented GPU joins the mesh as
+   an ordinary worker via the join token.
+
+The plugin SDK is pinned to upstream Mesh main commit
+`2809443345ea8134db62a8b433f5bb2bb5f1d123`; the real host handshake and an MCP
+status call passed the validation checkpoint recorded in
+[V0_VALIDATION.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/V0_VALIDATION.md).
+
+## Control directory state
+
+All attempt state is small private JSON under the plan's `control_directory`
+(mode `0700`). The plugin writes with `create_new`, mode `0600`, and no-follow
+open flags, so nothing is ever appended to or reused:
+
+| File | Role |
+| --- | --- |
+| `operator.lock` | Exclusive advisory lock; quotes, launches, and removes serialize on it. |
+| `quote-<id>.json` | A priced quote: plan snapshot, target snapshot, prices, 30-second expiry. |
+| `operator-plan.json` | The plan snapshot frozen at launch. |
+| `operator-intent.json` | The durable launch intent, written **before** the controller spawns. A consumed intent is never reset by a tool call. |
+| `operator.log` | Controller stderr from the detached launch. |
+| `down-requested` | Marker written by `remove`; the controller's independent cleanup acts on it. |
+
+The status projection also reads controller evidence in the attempt directory
+(`token-ready.json`, `token-observation.json`, `desktop-node.json`,
+`demo-evidence.json`, `cleanup-evidence.json`), treating missing or partial
+files conservatively as not ready.
+
+## Verification gates
+
+Token-mode readiness requires evidence, not optimism:
+
+- **Target binding** — before quoting, before launch, and on every status, the
+  plugin fetches the worker's loopback console `/api/status` and requires the
+  reported `node_id` and `mesh_id` to match the target file. A changed mesh
+  refuses the operation.
+- **Single intended peer** — `ready` additionally requires the mesh status to
+  show exactly one peer matching the recorded ready node; ambiguous multi-host
+  canary attribution is refused.
+- **Bounded runtime** — planned runtime plus cleanup must fit within 1800
+  seconds and the plan's `max_runtime_seconds`; the worker image carries the
+  prototype's bounded download settings (zero Hub and Xet retries, isolated
+  cache, implicit Hub credentials disabled, one inference slot, 4096-token
+  context, no draft model).
+- **Inference acceptance** — a worker acknowledgement, a running status, or a
+  model listing alone is not successful inference. Token-mode verification
+  requires the selected mesh, the sole intended remote peer, the exact model
+  response, and a real canary — and `status` reports `inference_verified` only
+  from retained evidence after the run.
+- **Destruction** — `provider_confirmed_removed` requires cleanup evidence
+  recording provider-confirmed absence of the exact instance. Failed or
+  unsettled attempts retain their reservations; stopped is not destroyed.
+
+## Token-only vs certified admission
+
+Token-only v0 (`admission:
+"token-only-provider-trusted"`) delivers the mesh join token over the
+instance's authenticated, host-key-pinned SSH connection via stdin. The token
+supplies connection information — not owner-issued identity. The provider can
+inspect the worker and its inference data, so this suits a dedicated mesh
+where that trust is acceptable. The earlier certified prototype remains in the
+source for comparison and cannot silently fall back to token mode; certified
+worker admission (owner-issued node certificates without exposing the owner
+signing key) is the follow-up tracked in
+[issue #1](https://github.com/Mesh-LLM/m8s-plugin/issues/1) and decision
+[P001](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/decisions/P001-secure-admission.md).
+
+## What commonly goes wrong
+
+- **Assuming quote = rental** — a quote is a read-only estimate; only launch
+  creates an attempt, and it is irreversible except through removal.
+- **Retrying a failed launch in place** — never delete intent or accounting
+  files; start a fresh reconciled attempt instead.
+- **Reading generic errors as bugs** — refusal messages are deliberately
+  vague; the evidence trail is on disk, not in the tool response.
+- **Treating a stopped instance as destroyed** — only provider-confirmed
+  absence counts.
+
+## Authoritative references
+
+- v0 design and runbook:
+  [docs/V0_TOKEN_JOIN.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/V0_TOKEN_JOIN.md)
+- Live acceptance evidence:
+  [docs/V0_ACCEPTANCE.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/V0_ACCEPTANCE.md)
+- Validation checkpoint:
+  [docs/V0_VALIDATION.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/V0_VALIDATION.md)
+- Stock-mesh token decision:
+  [docs/decisions/P007-stock-mesh-token-v0.md](https://github.com/Mesh-LLM/m8s-plugin/blob/main/docs/decisions/P007-stock-mesh-token-v0.md)
